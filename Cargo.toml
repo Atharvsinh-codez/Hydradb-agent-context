@@ -188,7 +188,7 @@ query-service-discovery = ["query-transport", "dep:reqwest"]
 client-api = ["query-transport", "hydradb-graph-slate/client-api"]
 query-telemetry = ["client-api", "dep:hydradb-query-telemetry"]
 bolt-server = ["client-api", "query-transport-tls", "dep:boltr", "dep:hydradb-bolt-server", "hydradb-protocol/bolt"]
-http-api = ["client-api", "query-transport-tls", "dep:axum", "dep:axum-server"]
+http-api = ["client-api", "query-transport-tls", "dep:axum", "dep:axum-server", "dep:getrandom", "dep:reqwest"]
 public-client-protocols = ["bolt-server", "http-api"]
 server-runtime = [
     "public-client-protocols",

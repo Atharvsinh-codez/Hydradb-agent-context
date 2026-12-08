@@ -4,6 +4,7 @@ use hydradb_graph_slate::{
     remote_read_options, GraphStorageSnapshot, LocalWriteGuard, QueryFloat, SlateGraphStore, VertexPropertyList, VertexPropertyValue,
 };
 use slatedb::{DbTransaction, IsolationLevel};
+use std::future::Future;
 
 const MAX_CANDIDATES: usize = 4096;
 const MAX_VISITED: usize = 8192;
@@ -41,6 +42,8 @@ pub(super) struct Record {
     text: String,
     evidence: Evidence,
     embedding: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    readers: Option<Vec<String>>,
 }
 
 impl Record {
@@ -50,14 +53,38 @@ impl Record {
             text,
             evidence,
             embedding: encode_vertex_property_value_record(&VertexPropertyValue::List(list)),
+            readers: None,
         }
+    }
+
+    pub(super) fn restrict(mut self, readers: Option<Vec<String>>) -> Self {
+        self.readers = readers;
+        self
     }
 }
 
 #[derive(Deserialize, Serialize)]
-struct Active {
+pub(super) struct Active {
     revision: String,
     chunks: usize,
+    #[serde(default)]
+    deleted: bool,
+}
+
+impl Active {
+    pub(super) fn revision(&self) -> Option<&str> {
+        (!self.deleted).then_some(&self.revision)
+    }
+
+    pub(super) fn stamp(&self) -> String {
+        format!("{}:{}", if self.deleted { "deleted" } else { "active" }, self.revision)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct Stage {
+    pub(super) stamp: Option<String>,
+    pub(super) records: Vec<Record>,
 }
 
 #[derive(Serialize)]
@@ -75,41 +102,48 @@ struct Matches {
 
 pub(super) enum Visibility<'a> {
     Memory(&'a str),
-    Knowledge(&'a str),
+    Knowledge(&'a str, &'a str),
 }
 
 impl Visibility<'_> {
     fn prefix(&self, project: &Project) -> String {
         match self {
             Self::Memory(subject) => format!("{}memory/{subject}/", project.prefix),
-            Self::Knowledge(version) => format!("{}knowledge/{version}/active/", project.prefix),
+            Self::Knowledge(version, _) => format!("{}knowledge/{version}/active/", project.prefix),
         }
     }
 
     fn accepts(&self, evidence: &Evidence) -> bool {
         match (self, evidence) {
             (Self::Memory(_), Evidence::Memory { .. }) => true,
-            (Self::Knowledge(version), Evidence::Knowledge { product_version, .. }) => version == product_version,
+            (Self::Knowledge(version, _), Evidence::Knowledge { product_version, .. }) => version == product_version,
             _ => false,
+        }
+    }
+
+    fn allowed(&self, record: &Record) -> bool {
+        match self {
+            Self::Memory(_) => true,
+            Self::Knowledge(_, subject) => record.readers.as_ref().is_none_or(|readers| readers.iter().any(|id| id == subject)),
         }
     }
 }
 
 impl Project {
-    fn binding_key(&self) -> String {
+    pub(super) fn binding_key(&self) -> String {
         format!("{}collection", self.prefix)
     }
 }
 
-fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
+pub(super) fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
     serde_json::to_vec(value).map_err(|_| CORRUPT)
 }
 
-fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+pub(super) fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     serde_json::from_slice(bytes).map_err(|_| CORRUPT)
 }
 
-async fn begin(store: &SlateGraphStore, project: &Project) -> Result<(DbTransaction, LocalWriteGuard)> {
+async fn begin(store: &SlateGraphStore, project: &Project, preview: Option<&preview::Preview>) -> Result<(DbTransaction, LocalWriteGuard)> {
     store.ensure_write_authority(&project.cell, OPERATION)?;
     let guard = store.acquire_local_write_guard_no_fence(&project.cell, OPERATION).await?;
     store.validate_changing_write().await?;
@@ -118,10 +152,38 @@ async fn begin(store: &SlateGraphStore, project: &Project) -> Result<(DbTransact
     let key = project.binding_key();
     let binding = read_txn_remote(&txn, &key).await?;
     check_binding(project, binding.as_deref())?;
+    if let Some(preview) = preview {
+        preview.begin(project, &txn, binding.is_some()).await?;
+    }
     if binding.is_none() {
         txn.put(key.as_bytes(), encode(&project.collection)?)?;
     }
     Ok((txn, guard))
+}
+
+pub(super) async fn count(txn: &DbTransaction, key: &str) -> Result<usize> {
+    read_txn_remote(txn, key)
+        .await?
+        .as_deref()
+        .map(decode)
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
+pub(super) async fn active(txn: &DbTransaction, base: &str, source: &str) -> Result<Option<Active>> {
+    read_txn_remote(txn, &format!("{base}head/{source}"))
+        .await?
+        .as_deref()
+        .map(decode)
+        .transpose()
+}
+
+fn active_count_key(base: &str) -> String {
+    format!("{base}active_count")
+}
+
+fn memory_count_key(principal: &Principal) -> String {
+    format!("{}preview/memory_slots/{}", principal.project.prefix, principal.subject)
 }
 
 fn check_binding(project: &Project, binding: Option<&[u8]>) -> Result<()> {
@@ -134,6 +196,34 @@ fn check_binding(project: &Project, binding: Option<&[u8]>) -> Result<()> {
 }
 
 impl Context {
+    async fn commit(&self, project: &Project, txn: DbTransaction) -> Result<()> {
+        if let Some(preview) = &self.preview {
+            preview.commit(project, txn).await
+        } else {
+            Ok(commit_txn_strict(txn, true).await?)
+        }
+    }
+
+    pub(super) async fn write<T, F, Fut>(&self, project: &Project, operation: F) -> Result<T>
+    where
+        F: FnOnce(DbTransaction) -> Fut,
+        Fut: Future<Output = Result<(DbTransaction, T, bool)>>,
+    {
+        let _scope = self.node.scope_capacity_release_guard();
+        let cluster = self
+            .node
+            .cluster_for_scope_write_wait(&self.node.root_scope(), &project.cell)
+            .await?;
+        let store = &cluster.shard(&project.cell)?.storage;
+        let _permit = store.acquire_graph_write_permit(OPERATION).await?;
+        let (txn, _guard) = begin(store, project, self.preview.as_ref()).await?;
+        let (txn, value, changed) = operation(txn).await?;
+        if changed {
+            self.commit(project, txn).await?;
+        }
+        Ok(value)
+    }
+
     pub(super) async fn put_memory(&self, principal: &Principal, record: Record) -> Result<()> {
         let project = &principal.project;
         let Evidence::Memory { key, .. } = &record.evidence else {
@@ -146,10 +236,12 @@ impl Context {
             .await?;
         let store = &cluster.shard(&project.cell)?.storage;
         let _permit = store.acquire_graph_write_permit(OPERATION).await?;
-        let (txn, _guard) = begin(store, project).await?;
-        let storage_key = format!("{}{key}", Visibility::Memory(&principal.subject).prefix(project));
+        let (txn, _guard) = begin(store, project, self.preview.as_ref()).await?;
+        let prefix = Visibility::Memory(&principal.subject).prefix(project);
+        let storage_key = format!("{prefix}{key}");
         let bytes = encode(&record)?;
-        if read_txn_remote(&txn, &storage_key).await?.as_deref() == Some(&bytes) {
+        let prior = read_txn_remote(&txn, &storage_key).await?;
+        if prior.as_deref() == Some(&bytes) {
             return Ok(());
         }
         if let Some(expiry) = record.evidence.expiry() {
@@ -157,8 +249,43 @@ impl Context {
                 return Err(Error::bad("expiry_in_past"));
             }
         }
+        if self.preview.is_some() && prior.is_none() {
+            let key = memory_count_key(principal);
+            let mut slots = count(&txn, &key).await?;
+            if slots == preview::MAX_MEMORY_SLOTS {
+                let cutoff = now_ms()?;
+                let mut scan = txn
+                    .scan_prefix_with_options(prefix.as_bytes(), .., &hydradb_graph_slate::remote_bulk_scan_options())
+                    .await?;
+                let mut visited = 0;
+                let mut expired = None;
+                while let Some(row) = scan.next().await? {
+                    visited += 1;
+                    if visited > preview::MAX_MEMORY_SLOTS {
+                        return Err(CORRUPT);
+                    }
+                    let held: Record = decode(&row.value)?;
+                    if !matches!(held.evidence, Evidence::Memory { .. }) {
+                        return Err(CORRUPT);
+                    }
+                    if held.evidence.expiry().is_some_and(|expiry| expiry <= cutoff) {
+                        expired = Some(row.key);
+                        break;
+                    }
+                }
+                if let Some(expired) = expired {
+                    txn.delete(expired)?;
+                    slots -= 1;
+                } else {
+                    return Err(Error::capacity("memory_slot_limit"));
+                }
+            } else if slots > preview::MAX_MEMORY_SLOTS {
+                return Err(CORRUPT);
+            }
+            txn.put(key.as_bytes(), encode(&(slots + 1))?)?;
+        }
         txn.put(storage_key.as_bytes(), bytes)?;
-        commit_txn_strict(txn, true).await?;
+        self.commit(project, txn).await?;
         Ok(())
     }
 
@@ -171,11 +298,16 @@ impl Context {
             .await?;
         let store = &cluster.shard(&project.cell)?.storage;
         let _permit = store.acquire_graph_write_permit(OPERATION).await?;
-        let (txn, _guard) = begin(store, project).await?;
+        let (txn, _guard) = begin(store, project, self.preview.as_ref()).await?;
         let storage_key = format!("{}{key}", Visibility::Memory(&principal.subject).prefix(project));
         if read_txn_remote(&txn, &storage_key).await?.is_some() {
+            if self.preview.is_some() {
+                let key = memory_count_key(principal);
+                let slots = count(&txn, &key).await?.checked_sub(1).ok_or(CORRUPT)?;
+                txn.put(key.as_bytes(), encode(&slots)?)?;
+            }
             txn.delete(storage_key.as_bytes())?;
-            commit_txn_strict(txn, true).await?;
+            self.commit(project, txn).await?;
         }
         Ok(())
     }
@@ -197,7 +329,7 @@ impl Context {
             .await?;
         let store = &cluster.shard(&project.cell)?.storage;
         let _permit = store.acquire_graph_write_permit(OPERATION).await?;
-        let (txn, _guard) = begin(store, project).await?;
+        let (txn, _guard) = begin(store, project, self.preview.as_ref()).await?;
         if let Some(existing) = read_txn_remote(&txn, &staged_key).await? {
             return if existing.as_ref() == staged {
                 Ok(())
@@ -206,7 +338,7 @@ impl Context {
             };
         }
         txn.put(staged_key.as_bytes(), staged)?;
-        commit_txn_strict(txn, true).await?;
+        self.commit(project, txn).await?;
         Ok(())
     }
 
@@ -229,17 +361,13 @@ impl Context {
             .await?;
         let store = &cluster.shard(&project.cell)?.storage;
         let _permit = store.acquire_graph_write_permit(OPERATION).await?;
-        let (txn, _guard) = begin(store, project).await?;
-        let head = read_txn_remote(&txn, &head_key)
-            .await?
-            .as_deref()
-            .map(decode::<Active>)
-            .transpose()?;
-        let current = head.as_ref().map(|head| &head.revision);
-        if current == Some(revision) {
+        let (txn, _guard) = begin(store, project, self.preview.as_ref()).await?;
+        let head = active(&txn, &base, source_id).await?;
+        let current = head.as_ref().and_then(Active::revision);
+        if current == Some(revision.as_str()) {
             return Ok(());
         }
-        if current != expected_active.as_ref() {
+        if current != expected_active.as_deref() {
             return Err(Error::conflict("active_revision_mismatch"));
         }
         if read_txn_remote(&txn, &published_key).await?.is_some() {
@@ -248,7 +376,15 @@ impl Context {
         let bytes = read_txn_remote(&txn, &staged_key)
             .await?
             .ok_or(Error(StatusCode::NOT_FOUND, "revision_not_staged"))?;
-        let records: Vec<Record> = decode(&bytes)?;
+        let records = if self.preview.is_some() {
+            let stage: Stage = decode(&bytes)?;
+            if stage.stamp != head.as_ref().map(Active::stamp) {
+                return Err(Error::conflict("job_obsolete"));
+            }
+            stage.records
+        } else {
+            decode(&bytes)?
+        };
         let chunks = records.len();
         if !(1..=MAX_CHUNKS).contains(&chunks) {
             return Err(CORRUPT);
@@ -266,34 +402,42 @@ impl Context {
             }
             txn.put(format!("{active_prefix}{ordinal:04}").as_bytes(), encode(&record)?)?;
         }
+        let previous_chunks = head.as_ref().map_or(0, |head| head.chunks);
         if let Some(head) = head {
-            if !(1..=MAX_CHUNKS).contains(&head.chunks) {
+            if head.chunks > MAX_CHUNKS || head.deleted != (head.chunks == 0) {
                 return Err(CORRUPT);
             }
             for ordinal in chunks..head.chunks {
                 txn.delete(format!("{active_prefix}{ordinal:04}").as_bytes())?;
             }
         }
+        if self.preview.is_some() {
+            let key = active_count_key(&base);
+            let current_count = count(&txn, &key).await?;
+            let new_count = current_count.checked_sub(previous_chunks).ok_or(CORRUPT)? + chunks;
+            if new_count > preview::MAX_ACTIVE_CHUNKS {
+                return Err(Error::capacity("preview_active_chunk_limit"));
+            }
+            txn.put(key.as_bytes(), encode(&new_count)?)?;
+        }
         txn.put(
             head_key.as_bytes(),
             encode(&Active {
                 revision: revision.clone(),
                 chunks,
+                deleted: false,
             })?,
         )?;
         txn.put(published_key.as_bytes(), b"1")?;
-        commit_txn_strict(txn, true).await?;
+        self.commit(project, txn).await?;
         Ok(())
     }
 
-    pub(super) async fn retrieve(
-        &self,
-        project: &Project,
-        visibility: Visibility<'_>,
-        query: Vec<f64>,
-        top_k: usize,
-        deadline: Instant,
-    ) -> Result<Response> {
+    pub(super) async fn read<T, F, Fut>(&self, project: &Project, operation: F) -> Result<T>
+    where
+        F: FnOnce(Arc<GraphStorageSnapshot>) -> Fut,
+        Fut: Future<Output = Result<T>>,
+    {
         let _scope = self.node.scope_capacity_release_guard();
         let cluster = self
             .node
@@ -306,21 +450,76 @@ impl Context {
         if !matches!(snapshot.as_ref(), GraphStorageSnapshot::Writer(_)) {
             return Err(unavailable());
         }
-        let hits = exact_search(&snapshot, project, visibility, query, top_k, deadline).await?;
-        let matches = Matches { results: hits };
-        let response = bounded_response(&matches)?;
-        let now = now_ms()?;
-        if matches
-            .results
-            .iter()
-            .any(|hit| hit.evidence.expiry().is_some_and(|expiry| expiry <= now))
-        {
-            return Err(Error(StatusCode::SERVICE_UNAVAILABLE, "visibility_changed_retry"));
+        if let Some(preview) = &self.preview {
+            preview.validate_snapshot(project, &snapshot).await?;
+        }
+        let value = operation(Arc::clone(&snapshot)).await?;
+        if let Some(preview) = &self.preview {
+            preview.validate_snapshot(project, &snapshot).await?;
         }
         if !cluster.holds_context_writer(&project.cell, epoch) {
             return Err(unavailable());
         }
-        Ok(response)
+        Ok(value)
+    }
+
+    pub(super) async fn retrieve(
+        &self,
+        project: &Project,
+        visibility: Visibility<'_>,
+        query: Vec<f64>,
+        top_k: usize,
+        deadline: Instant,
+    ) -> Result<Response> {
+        let candidate_limit = if self.preview.is_some() {
+            preview::MAX_ACTIVE_CHUNKS
+        } else {
+            MAX_CANDIDATES
+        };
+        self.read(project, |snapshot| async move {
+            let hits = exact_search(&snapshot, project, visibility, query, top_k, deadline, candidate_limit).await?;
+            let matches = Matches { results: hits };
+            let response = bounded_response(&matches)?;
+            let now = now_ms()?;
+            if matches
+                .results
+                .iter()
+                .any(|hit| hit.evidence.expiry().is_some_and(|expiry| expiry <= now))
+            {
+                return Err(Error(StatusCode::SERVICE_UNAVAILABLE, "visibility_changed_retry"));
+            }
+            Ok(response)
+        })
+        .await
+    }
+
+    pub(super) async fn delete_source(&self, project: &Project, version: &str, source: &str) -> Result<()> {
+        let base = format!("{}knowledge/{version}/", project.prefix);
+        self.write(project, |txn| async move {
+            let head = active(&txn, &base, source).await?;
+            if head.as_ref().is_some_and(|a| a.deleted) {
+                return Ok((txn, (), false));
+            }
+            if let Some(head) = &head {
+                if !(1..=MAX_CHUNKS).contains(&head.chunks) {
+                    return Err(CORRUPT);
+                }
+                let key = active_count_key(&base);
+                let new_count = count(&txn, &key).await?.checked_sub(head.chunks).ok_or(CORRUPT)?;
+                txn.put(key.as_bytes(), encode(&new_count)?)?;
+                for ordinal in 0..head.chunks {
+                    txn.delete(format!("{base}active/{source}/{ordinal:04}").as_bytes())?;
+                }
+            }
+            let tombstone = Active {
+                revision: head.map_or_else(String::new, |head| head.revision),
+                chunks: 0,
+                deleted: true,
+            };
+            txn.put(format!("{base}head/{source}").as_bytes(), encode(&tombstone)?)?;
+            Ok((txn, (), true))
+        })
+        .await
     }
 }
 
@@ -346,25 +545,13 @@ async fn exact_search(
     mut query: Vec<f64>,
     top_k: usize,
     deadline: Instant,
+    candidate_limit: usize,
 ) -> Result<Vec<Hit>> {
     let (scale, norm) = norm_parts(&query).ok_or(CORRUPT)?;
     for x in &mut query {
         *x = (*x / scale) / norm;
     }
-    let options = remote_read_options();
-    let key = project.binding_key();
-    let dropped_key = keys::cell_drop_marker(&project.cell);
-    let pending_key = keys::cell_drop_pending_marker(&project.cell);
-    let (binding, dropped, pending) = tokio::try_join!(
-        snapshot.get_with_options(key.as_bytes(), &options),
-        snapshot.get_with_options(dropped_key.as_bytes(), &options),
-        snapshot.get_with_options(pending_key.as_bytes(), &options),
-    )?;
-    if dropped.is_some() || pending.is_some() {
-        return Err(Error(StatusCode::SERVICE_UNAVAILABLE, "cell_unavailable"));
-    }
-    check_binding(project, binding.as_deref())?;
-    if binding.is_none() {
+    if !check_snapshot(snapshot, project).await? {
         return Ok(Vec::new());
     }
     let cutoff = now_ms()?;
@@ -389,11 +576,11 @@ async fn exact_search(
         if !visibility.accepts(&record.evidence) {
             return Err(CORRUPT);
         }
-        if record.evidence.expiry().is_some_and(|expiry| expiry <= cutoff) {
+        if !visibility.allowed(&record) || record.evidence.expiry().is_some_and(|expiry| expiry <= cutoff) {
             continue;
         }
         candidates += 1;
-        if candidates > MAX_CANDIDATES {
+        if candidates > candidate_limit {
             return Err(Error::capacity("candidate_limit"));
         }
         let VertexPropertyValue::List(VertexPropertyList::Float(vector)) =
@@ -424,4 +611,100 @@ async fn exact_search(
         }
     }
     Ok(best)
+}
+
+pub(super) async fn check_snapshot(snapshot: &GraphStorageSnapshot, project: &Project) -> Result<bool> {
+    let options = remote_read_options();
+    let key = project.binding_key();
+    let dropped_key = keys::cell_drop_marker(&project.cell);
+    let pending_key = keys::cell_drop_pending_marker(&project.cell);
+    let (binding, dropped, pending) = tokio::try_join!(
+        snapshot.get_with_options(key.as_bytes(), &options),
+        snapshot.get_with_options(dropped_key.as_bytes(), &options),
+        snapshot.get_with_options(pending_key.as_bytes(), &options),
+    )?;
+    if dropped.is_some() || pending.is_some() {
+        return Err(Error(StatusCode::SERVICE_UNAVAILABLE, "cell_unavailable"));
+    }
+    check_binding(project, binding.as_deref())?;
+    Ok(binding.is_some())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ListInput {
+    after: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct ListedMemory {
+    text: String,
+    #[serde(flatten)]
+    evidence: Evidence,
+}
+
+#[derive(Serialize)]
+struct MemoryPage {
+    results: Vec<ListedMemory>,
+    next_after: Option<String>,
+}
+
+impl Context {
+    pub(super) async fn list_memory(&self, principal: &Principal, input: ListInput, deadline: Instant) -> Result<Response> {
+        let page_size = input.limit.unwrap_or(8);
+        if !(1..=10).contains(&page_size) {
+            return Err(Error::capacity("memory_page_limit"));
+        }
+        if let Some(after) = &input.after {
+            require_id(after)?;
+        }
+        let project = &principal.project;
+        self.read(project, |snapshot| async move {
+            let mut page = MemoryPage {
+                results: Vec::new(),
+                next_after: None,
+            };
+            if !check_snapshot(&snapshot, project).await? {
+                return bounded_response(&page);
+            }
+            let prefix = Visibility::Memory(&principal.subject).prefix(project);
+            let options = hydradb_graph_slate::remote_bulk_scan_options();
+            let mut scan = snapshot.scan_prefix_with_options(prefix.as_bytes(), .., &options).await?;
+            let cutoff = now_ms()?;
+            let mut last = None;
+            let mut visited = 0;
+            while let Some(row) = scan.next().await? {
+                visited += 1;
+                if visited > preview::MAX_MEMORY_SLOTS {
+                    return Err(Error::capacity("memory_slot_limit"));
+                }
+                if Instant::now() >= deadline {
+                    return Err(TIMEOUT);
+                }
+                let record: Record = decode(&row.value)?;
+                let Evidence::Memory { key, expires_at_ms, .. } = &record.evidence else {
+                    return Err(CORRUPT);
+                };
+                if expires_at_ms.is_some_and(|expiry| expiry <= cutoff) || input.after.as_ref().is_some_and(|after| key <= after) {
+                    continue;
+                }
+                if page.results.len() == page_size {
+                    page.next_after = last;
+                    break;
+                }
+                last = Some(key.clone());
+                page.results.push(ListedMemory {
+                    text: record.text,
+                    evidence: record.evidence,
+                });
+            }
+            let now = now_ms()?;
+            if page.results.iter().any(|item| item.evidence.expiry().is_some_and(|at| at <= now)) {
+                return Err(Error(StatusCode::SERVICE_UNAVAILABLE, "visibility_changed_retry"));
+            }
+            bounded_response(&page)
+        })
+        .await
+    }
 }

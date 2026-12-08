@@ -1,6 +1,8 @@
+mod preview;
 mod storage;
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -46,12 +48,21 @@ struct PrincipalConfig {
     token_sha256: String,
     #[serde(default)]
     publish_knowledge: bool,
+    access: Option<Access>,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Access {
+    Read,
+    Write,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
     projects: Vec<ProjectConfig>,
+    embedding_adapter: Option<preview::AdapterConfig>,
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
@@ -62,6 +73,7 @@ struct Collection {
 }
 
 struct Project {
+    id: String,
     cell: String,
     prefix: String,
     collection: Collection,
@@ -71,12 +83,23 @@ struct Principal {
     project: Arc<Project>,
     subject: String,
     publish_knowledge: bool,
+    access: Option<Access>,
 }
+
+type Principals = Vec<([u8; 32], Arc<Principal>)>;
 
 struct Context {
     node: Arc<ScopedRoutedGraphCluster>,
-    principals: Vec<([u8; 32], Arc<Principal>)>,
-    admission: Semaphore,
+    principals: Principals,
+    admission: Arc<Semaphore>,
+    preview: Option<preview::Preview>,
+}
+
+fn invalid(reason: &str) -> crate::GraphError {
+    crate::GraphError::CorruptValue {
+        key: "agent_context_config".to_owned(),
+        reason: reason.to_owned(),
+    }
 }
 
 /// Builds the staging routes for the public HTTP listener. The trusted file
@@ -87,20 +110,42 @@ pub fn agent_context_routes(
     graph_token: &str,
     config: &[u8],
 ) -> crate::Result<Router> {
-    fn invalid(reason: &str) -> crate::GraphError {
-        crate::GraphError::CorruptValue {
-            key: "agent_context_config".to_owned(),
-            reason: reason.to_owned(),
-        }
+    let (principals, adapter) = parse_config(directory, Sha256::digest(graph_token.as_bytes()).into(), config, false)?;
+    if adapter.is_some() {
+        return Err(invalid("embedding adapter requires preview mode"));
     }
+    Ok(routes(node, principals, None))
+}
+
+pub fn agent_context_preview_routes(
+    node: Arc<ScopedRoutedGraphCluster>,
+    directory: &ObjectStoreNodeDirectory,
+    graph_token: &str,
+    principals_file: PathBuf,
+    guard_dir: PathBuf,
+) -> crate::Result<Router> {
+    let preview = preview::Preview::open(
+        directory.clone(),
+        Sha256::digest(graph_token.as_bytes()).into(),
+        principals_file,
+        guard_dir,
+    )?;
+    Ok(routes(node, Vec::new(), Some(preview)))
+}
+
+fn parse_config(
+    directory: &ObjectStoreNodeDirectory,
+    graph_hash: [u8; 32],
+    config: &[u8],
+    preview: bool,
+) -> crate::Result<(Principals, Option<preview::AdapterConfig>)> {
     if config.len() > MAX_BODY {
         return Err(invalid("principal file too large"));
     }
     let config: Config = serde_json::from_slice(config).map_err(|_| invalid("invalid principal file schema"))?;
-    if config.projects.is_empty() || config.projects.len() > 32 {
-        return Err(invalid("expected 1–32 context projects"));
+    if (!preview && config.projects.is_empty()) || config.projects.len() > 32 {
+        return Err(invalid("invalid context project count"));
     }
-    let graph_hash: [u8; 32] = Sha256::digest(graph_token.as_bytes()).into();
     let mut hashes = HashSet::from([graph_hash]);
     let mut projects = HashSet::new();
     let mut cells = HashSet::new();
@@ -111,8 +156,8 @@ pub fn agent_context_routes(
             || !cells.insert(config.cell.clone())
             || !directory.contains_cell(&config.cell).unwrap_or(false)
             || !model_id(&config.model)
-            || !(1..=MAX_DIMENSION).contains(&config.dimension)
-            || config.principals.is_empty()
+            || !(1..=if preview { preview::MAX_DIMENSIONS } else { MAX_DIMENSION }).contains(&config.dimension)
+            || (!preview && config.principals.is_empty())
             || principals.len() + config.principals.len() > 256
         {
             return Err(invalid(
@@ -125,6 +170,7 @@ pub fn agent_context_routes(
             config.project
         );
         let project = Arc::new(Project {
+            id: config.project,
             cell: config.cell,
             prefix,
             collection: Collection {
@@ -134,7 +180,11 @@ pub fn agent_context_routes(
         });
         for entry in config.principals {
             let hash = parse_hash(&entry.token_sha256).ok_or_else(|| invalid("invalid token digest"))?;
-            if !identifier(&entry.subject) || !hashes.insert(hash) {
+            if !identifier(&entry.subject)
+                || !hashes.insert(hash)
+                || (preview && (entry.access.is_none() || entry.publish_knowledge && entry.access != Some(Access::Write)))
+                || (!preview && entry.access.is_some())
+            {
                 return Err(invalid("invalid subject or duplicate credential"));
             }
             principals.push((
@@ -143,25 +193,43 @@ pub fn agent_context_routes(
                     project: Arc::clone(&project),
                     subject: entry.subject,
                     publish_knowledge: entry.publish_knowledge,
+                    access: entry.access,
                 }),
             ));
         }
     }
+    Ok((principals, config.embedding_adapter))
+}
+
+fn routes(node: Arc<ScopedRoutedGraphCluster>, principals: Principals, preview: Option<preview::Preview>) -> Router {
     let state = Arc::new(Context {
         node,
         principals,
-        admission: Semaphore::new(8),
+        admission: Arc::new(Semaphore::new(8)),
+        preview,
     });
-    let search = Router::new()
+    let mut search = Router::new()
         .route("/v1/memories:recall", post(recall))
-        .route("/v1/knowledge/search", post(search))
-        .layer(middleware::from_fn_with_state((Arc::clone(&state), SEARCH_TIMEOUT), guard));
-    let writes = Router::new()
+        .route("/v1/knowledge/search", post(search));
+    let mut writes = Router::new()
         .route("/v1/memories/{key}", put(put_memory).delete(delete_memory))
-        .route("/v1/knowledge/ingest", post(ingest))
-        .route("/v1/knowledge/publish", post(publish))
-        .layer(middleware::from_fn_with_state((Arc::clone(&state), WRITE_TIMEOUT), guard));
-    Ok(search.merge(writes).layer(DefaultBodyLimit::max(MAX_BODY)).with_state(state))
+        .route("/v1/knowledge/publish", post(publish));
+    if state.preview.is_some() {
+        (search, writes) = preview::routes(search, writes);
+    } else {
+        writes = writes.route("/v1/knowledge/ingest", post(ingest));
+    }
+    search
+        .layer(middleware::from_fn_with_state(
+            (Arc::clone(&state), SEARCH_TIMEOUT, Access::Read),
+            guard,
+        ))
+        .merge(writes.layer(middleware::from_fn_with_state(
+            (Arc::clone(&state), WRITE_TIMEOUT, Access::Write),
+            guard,
+        )))
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+        .with_state(state)
 }
 
 fn parse_hash(value: &str) -> Option<[u8; 32]> {
@@ -215,7 +283,17 @@ type Result<T> = std::result::Result<T, Error>;
 const CORRUPT: Error = Error(StatusCode::INTERNAL_SERVER_ERROR, "invalid_stored_context");
 const TIMEOUT: Error = Error(StatusCode::GATEWAY_TIMEOUT, "context_timeout");
 
-async fn guard(State((state, budget)): State<(Arc<Context>, Duration)>, mut request: Request, next: Next) -> Response {
+fn lookup(principals: &Principals, hash: &[u8; 32]) -> Option<Arc<Principal>> {
+    let mut matched = None;
+    for (candidate, principal) in principals {
+        if bool::from(candidate.ct_eq(hash)) {
+            matched = Some(Arc::clone(principal));
+        }
+    }
+    matched
+}
+
+async fn guard(State((state, budget, required)): State<(Arc<Context>, Duration, Access)>, mut request: Request, next: Next) -> Response {
     let mut headers = request.headers().get_all(header::AUTHORIZATION).iter();
     let token = headers
         .next()
@@ -223,36 +301,48 @@ async fn guard(State((state, budget)): State<(Arc<Context>, Duration)>, mut requ
         .and_then(|value| value.split_once(' '))
         .and_then(|(scheme, token)| scheme.eq_ignore_ascii_case("bearer").then_some(token))
         .filter(|token| (32..=512).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_graphic()));
-    let principal = token.filter(|_| headers.next().is_none()).and_then(|token| {
-        let hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-        let mut matched = None;
-        for (candidate, principal) in &state.principals {
-            if bool::from(candidate.ct_eq(&hash)) {
-                matched = Some(Arc::clone(principal));
+    let hash = token
+        .filter(|_| headers.next().is_none())
+        .map(|token| Sha256::digest(token.as_bytes()).into());
+    let authenticated = match (&state.preview, &hash) {
+        (Some(preview), Some(hash)) => preview.authenticate(hash),
+        (None, Some(hash)) => Ok(lookup(&state.principals, hash)),
+        (_, None) => Ok(None),
+    };
+    let mut response = match authenticated {
+        Err(error) => error.into_response(),
+        Ok(principal) => match principal {
+            None => {
+                let mut response = Error(StatusCode::UNAUTHORIZED, "invalid_credentials").into_response();
+                response
+                    .headers_mut()
+                    .insert(header::WWW_AUTHENTICATE, header::HeaderValue::from_static("Bearer"));
+                response
             }
-        }
-        matched
-    });
-    let mut response = match principal {
-        None => {
-            let mut response = Error(StatusCode::UNAUTHORIZED, "invalid_credentials").into_response();
-            response
-                .headers_mut()
-                .insert(header::WWW_AUTHENTICATE, header::HeaderValue::from_static("Bearer"));
-            response
-        }
-        Some(principal) => match state.admission.try_acquire() {
-            Err(_) => Error(StatusCode::SERVICE_UNAVAILABLE, "context_busy").into_response(),
-            Ok(_permit) => {
-                let deadline = Instant::now() + budget;
-                request.extensions_mut().insert(principal);
-                request.extensions_mut().insert(deadline);
-                let result = timeout_at(deadline, next.run(request)).await;
-                match result {
-                    Ok(response) if Instant::now() < deadline => response,
-                    _ => TIMEOUT.into_response(),
+            Some(principal) if principal.access.is_some_and(|access| access != required) => {
+                Error(StatusCode::FORBIDDEN, "credential_access_forbidden").into_response()
+            }
+            Some(principal) => match Arc::clone(&state.admission).try_acquire_owned() {
+                Err(_) => Error(StatusCode::SERVICE_UNAVAILABLE, "context_busy").into_response(),
+                Ok(_permit) => {
+                    let deadline = Instant::now() + budget;
+                    let validated = Arc::clone(&principal);
+                    request.extensions_mut().insert(principal);
+                    request.extensions_mut().insert(deadline);
+                    let result = timeout_at(deadline, next.run(request)).await;
+                    match result {
+                        Ok(response) if response.status().is_success() && state.preview.is_some() => {
+                            match state.preview.as_ref().unwrap().recheck(hash.as_ref().unwrap(), &validated) {
+                                Ok(()) if Instant::now() < deadline => response,
+                                Ok(()) => TIMEOUT.into_response(),
+                                Err(error) => error.into_response(),
+                            }
+                        }
+                        Ok(response) if Instant::now() < deadline => response,
+                        _ => TIMEOUT.into_response(),
+                    }
                 }
-            }
+            },
         },
     };
     response
@@ -413,7 +503,7 @@ async fn search(
     state
         .retrieve(
             &principal.project,
-            storage::Visibility::Knowledge(&input.product_version),
+            storage::Visibility::Knowledge(&input.product_version, &principal.subject),
             input.embedding,
             input.top_k,
             deadline,

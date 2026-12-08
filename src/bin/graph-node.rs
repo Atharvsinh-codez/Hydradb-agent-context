@@ -246,9 +246,9 @@ async fn run_node(
     let context_config = match std::env::var("GRAPH_AGENT_CONTEXT") {
         Err(std::env::VarError::NotPresent) => None,
         Ok(value) if value == "false" => None,
-        Ok(value) if value == "true" => Some(std::fs::read(
+        Ok(value) if value == "true" => Some(std::path::PathBuf::from(
             std::env::var_os("GRAPH_AGENT_CONTEXT_PRINCIPALS_FILE").ok_or("missing GRAPH_AGENT_CONTEXT_PRINCIPALS_FILE")?,
-        )?),
+        )),
         _ => return Err("GRAPH_AGENT_CONTEXT must be true or false".into()),
     };
     // One placement handle for the whole process, cloned into the routed
@@ -398,7 +398,10 @@ async fn run_node(
         .as_ref()
         .map(|metrics| buddy_wal::feed_routes(&node, &token, Arc::clone(metrics)));
     let context = match context_config {
-        Some(file) => hydradb::agent_context_routes(Arc::clone(&node), &directory, &token, &file)?,
+        Some(file) => match std::env::var_os("GRAPH_AGENT_CONTEXT_PREVIEW_GUARD_DIR") {
+            Some(guard) => hydradb::agent_context_preview_routes(Arc::clone(&node), &directory, &token, file, guard.into())?,
+            None => hydradb::agent_context_routes(Arc::clone(&node), &directory, &token, &std::fs::read(file)?)?,
+        },
         None => axum::Router::new(),
     };
     let listeners = ClientListeners::bind(

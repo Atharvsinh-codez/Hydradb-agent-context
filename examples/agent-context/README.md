@@ -1,5 +1,7 @@
 # Agent context (Phase 1 staging)
 
+For the separate invite-only mode, see [Private preview](PREVIEW.md).
+
 Use the graph node's public HTTP listener. The typed context routes are absent
 unless `GRAPH_AGENT_CONTEXT=true`; the internal HTTP listener never serves them.
 Use TLS for staging. `GRAPH_ALLOW_PLAINTEXT=true` in the test harness is for
