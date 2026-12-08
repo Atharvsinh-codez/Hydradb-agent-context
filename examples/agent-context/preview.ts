@@ -17,6 +17,20 @@ type MemoryPage = {
   results: { kind: "memory"; text: string; key: string; source: string; expires_at_ms: number | null }[];
   next_after: string | null;
 };
+type ChunkCursor = { revision: string; chunk: number };
+type ExportInput = { kind: "memory"; after?: string }
+  | { kind: "knowledge"; product_version: string; source_id: string; after?: ChunkCursor };
+type ExportRecord = { text: string; model: string; embedding_encoding: "f64be_hex"; embedding: string }
+  & ({ kind: "memory"; key: string; source: string; expires_at_ms: number | null }
+    | { kind: "knowledge"; source_id: string; source_uri: string; product_version: string; revision: string; chunk: number });
+
+export function decodeExportVector(record: ExportRecord): number[] {
+  if (record.embedding_encoding !== "f64be_hex" || !/^(?:[0-9a-f]{16})+$/.test(record.embedding)) {
+    throw new Error("Invalid exported vector");
+  }
+  const bytes = Buffer.from(record.embedding, "hex");
+  return Array.from({ length: bytes.length / 8 }, (_, i) => bytes.readDoubleBE(i * 8));
+}
 
 export class PreviewClient {
   reader: ContextClient;
@@ -49,6 +63,14 @@ export class PreviewClient {
 
   deleteSource(version: string, source: string) {
     return this.writer.request<void>(`/v1/knowledge/sources/${encodeURIComponent(version)}/${encodeURIComponent(source)}`, "DELETE");
+  }
+
+  export(input: ExportInput) {
+    return this.reader.request<{ record: ExportRecord | null; next_after: ChunkCursor | string | null }>("/v1/context/export", "POST", input);
+  }
+
+  forgetAll() {
+    return this.writer.request<{ deleted: number }>("/v1/memories", "DELETE", { confirm: true });
   }
 }
 

@@ -6,6 +6,10 @@ use hydradb_graph_slate::{
 use slatedb::{DbTransaction, IsolationLevel};
 use std::future::Future;
 
+mod lifecycle;
+
+pub(super) use lifecycle::ExportInput;
+
 const MAX_CANDIDATES: usize = 4096;
 const MAX_VISITED: usize = 8192;
 const MAX_SCANNED_BYTES: usize = 128 * 1024 * 1024;
@@ -100,6 +104,7 @@ struct Matches {
     results: Vec<Hit>,
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Visibility<'a> {
     Memory(&'a str),
     Knowledge(&'a str, &'a str),
@@ -196,15 +201,15 @@ fn check_binding(project: &Project, binding: Option<&[u8]>) -> Result<()> {
 }
 
 impl Context {
-    async fn commit(&self, project: &Project, txn: DbTransaction) -> Result<()> {
+    async fn commit(&self, project: &Project, txn: DbTransaction, change: preview::Change) -> Result<()> {
         if let Some(preview) = &self.preview {
-            preview.commit(project, txn).await
+            preview.commit(project, txn, change).await
         } else {
             Ok(commit_txn_strict(txn, true).await?)
         }
     }
 
-    pub(super) async fn write<T, F, Fut>(&self, project: &Project, operation: F) -> Result<T>
+    pub(super) async fn write<T, F, Fut>(&self, project: &Project, change: preview::Change, operation: F) -> Result<T>
     where
         F: FnOnce(DbTransaction) -> Fut,
         Fut: Future<Output = Result<(DbTransaction, T, bool)>>,
@@ -219,7 +224,7 @@ impl Context {
         let (txn, _guard) = begin(store, project, self.preview.as_ref()).await?;
         let (txn, value, changed) = operation(txn).await?;
         if changed {
-            self.commit(project, txn).await?;
+            self.commit(project, txn, change).await?;
         }
         Ok(value)
     }
@@ -285,7 +290,12 @@ impl Context {
             txn.put(key.as_bytes(), encode(&(slots + 1))?)?;
         }
         txn.put(storage_key.as_bytes(), bytes)?;
-        self.commit(project, txn).await?;
+        let change = if prior.is_some() {
+            preview::Change::Memory
+        } else {
+            preview::Change::Metadata
+        };
+        self.commit(project, txn, change).await?;
         Ok(())
     }
 
@@ -307,7 +317,7 @@ impl Context {
                 txn.put(key.as_bytes(), encode(&slots)?)?;
             }
             txn.delete(storage_key.as_bytes())?;
-            self.commit(project, txn).await?;
+            self.commit(project, txn, preview::Change::Memory).await?;
         }
         Ok(())
     }
@@ -338,7 +348,7 @@ impl Context {
             };
         }
         txn.put(staged_key.as_bytes(), staged)?;
-        self.commit(project, txn).await?;
+        self.commit(project, txn, preview::Change::Metadata).await?;
         Ok(())
     }
 
@@ -429,13 +439,18 @@ impl Context {
             })?,
         )?;
         txn.put(published_key.as_bytes(), b"1")?;
-        self.commit(project, txn).await?;
+        let change = if previous_chunks != 0 {
+            preview::Change::Knowledge
+        } else {
+            preview::Change::Metadata
+        };
+        self.commit(project, txn, change).await?;
         Ok(())
     }
 
-    pub(super) async fn read<T, F, Fut>(&self, project: &Project, operation: F) -> Result<T>
+    pub(super) async fn read<T, F, Fut>(&self, project: &Project, fence: preview::Fence, operation: F) -> Result<T>
     where
-        F: FnOnce(Arc<GraphStorageSnapshot>) -> Fut,
+        F: Fn(Arc<GraphStorageSnapshot>) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
         let _scope = self.node.scope_capacity_release_guard();
@@ -446,21 +461,41 @@ impl Context {
         let store = &cluster.shard(&project.cell)?.storage;
         let unavailable = || Error(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable");
         let epoch = store.writer_epoch().ok_or_else(unavailable)?;
-        let snapshot = store.snapshot().await?;
-        if !matches!(snapshot.as_ref(), GraphStorageSnapshot::Writer(_)) {
-            return Err(unavailable());
+        for attempt in 0..=3 {
+            if attempt > 0 {
+                ops::freshness(ops::Freshness::ReadRetry);
+                tokio::time::sleep(Duration::from_millis(5 * attempt)).await;
+            }
+            let snapshot = store.snapshot().await?;
+            if !matches!(snapshot.as_ref(), GraphStorageSnapshot::Writer(_)) {
+                return Err(unavailable());
+            }
+            let proof = if let Some(preview) = &self.preview {
+                if let Some(proof) = preview.prove_snapshot(project, &snapshot, fence).await? {
+                    Some((preview, proof))
+                } else if attempt < 3 {
+                    continue;
+                } else {
+                    return Err(preview::GUARD_UNAVAILABLE);
+                }
+            } else {
+                None
+            };
+            let value = operation(snapshot).await;
+            let result = if let Some((preview, proof)) = proof {
+                preview.verify_read(project, proof).and(value)
+            } else {
+                value
+            };
+            if !cluster.holds_context_writer(&project.cell, epoch) {
+                return Err(unavailable());
+            }
+            match result {
+                Err(Error(_, "visibility_changed_retry")) if self.preview.is_some() && attempt < 3 => continue,
+                result => return result,
+            }
         }
-        if let Some(preview) = &self.preview {
-            preview.validate_snapshot(project, &snapshot).await?;
-        }
-        let value = operation(Arc::clone(&snapshot)).await?;
-        if let Some(preview) = &self.preview {
-            preview.validate_snapshot(project, &snapshot).await?;
-        }
-        if !cluster.holds_context_writer(&project.cell, epoch) {
-            return Err(unavailable());
-        }
-        Ok(value)
+        Err(preview::GUARD_UNAVAILABLE)
     }
 
     pub(super) async fn retrieve(
@@ -476,26 +511,33 @@ impl Context {
         } else {
             MAX_CANDIDATES
         };
-        self.read(project, |snapshot| async move {
-            let hits = exact_search(&snapshot, project, visibility, query, top_k, deadline, candidate_limit).await?;
-            let matches = Matches { results: hits };
-            let response = bounded_response(&matches)?;
-            let now = now_ms()?;
-            if matches
-                .results
-                .iter()
-                .any(|hit| hit.evidence.expiry().is_some_and(|expiry| expiry <= now))
-            {
-                return Err(Error(StatusCode::SERVICE_UNAVAILABLE, "visibility_changed_retry"));
+        let fence = match &visibility {
+            Visibility::Memory(_) => preview::Fence::Memory,
+            Visibility::Knowledge(_, _) => preview::Fence::Knowledge,
+        };
+        self.read(project, fence, |snapshot| {
+            let query = query.clone();
+            async move {
+                let hits = exact_search(&snapshot, project, visibility, query, top_k, deadline, candidate_limit).await?;
+                let matches = Matches { results: hits };
+                let response = bounded_response(&matches)?;
+                let now = now_ms()?;
+                if matches
+                    .results
+                    .iter()
+                    .any(|hit| hit.evidence.expiry().is_some_and(|expiry| expiry <= now))
+                {
+                    return Err(Error(StatusCode::SERVICE_UNAVAILABLE, "visibility_changed_retry"));
+                }
+                Ok(response)
             }
-            Ok(response)
         })
         .await
     }
 
     pub(super) async fn delete_source(&self, project: &Project, version: &str, source: &str) -> Result<()> {
         let base = format!("{}knowledge/{version}/", project.prefix);
-        self.write(project, |txn| async move {
+        self.write(project, preview::Change::Knowledge, |txn| async move {
             let head = active(&txn, &base, source).await?;
             if head.as_ref().is_some_and(|a| a.deleted) {
                 return Ok((txn, (), false));
@@ -660,7 +702,8 @@ impl Context {
             require_id(after)?;
         }
         let project = &principal.project;
-        self.read(project, |snapshot| async move {
+        let input = &input;
+        self.read(project, preview::Fence::Memory, |snapshot| async move {
             let mut page = MemoryPage {
                 results: Vec::new(),
                 next_after: None,

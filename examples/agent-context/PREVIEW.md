@@ -1,5 +1,8 @@
 # Private preview: local operator path
 
+For export/delete, canary controls, monitoring, and restore procedures, see
+the [agent-context operations runbook](OPERATIONS.md).
+
 The preview is a single-node implementation to verify locally before
 onboarding customers. It keeps the Phase 1 and graph paths unchanged when not
 enabled. Use a new named project in a preconfigured graph cell; provisioning
@@ -105,9 +108,10 @@ credential tokens, request payloads or upstream response bodies.
 
 Every confirmed context mutation advances an independent per-project
 receipt. A read must use the current durable writer snapshot and match the
-receipt at the beginning and end of the read. Loss of the guard, mismatch
-with a restored store, or loss of writer authority fails closed, not back
-to a follower. The receipt journal saves intent before committing and
+receipt before scanning. Before responding, it rechecks writer ownership,
+credentials and the visibility fence for the workload. Loss of the guard,
+mismatch with a restored store, or loss of writer authority fails closed,
+not back to a follower. The receipt journal saves intent before committing and
 confirmation before responding. An unconfirmed intent whose marker is
 already durable is reconciled at the next write; reads may return `503`
 until then. These files and the current credential manifest are sensitive

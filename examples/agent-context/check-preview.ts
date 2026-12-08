@@ -10,11 +10,11 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { ContextHttpError } from "./quickstart.ts";
-import { type Bundle, PreviewClient, type PreviewDocument } from "./preview.ts";
+import { type Bundle, decodeExportVector, PreviewClient, type PreviewDocument } from "./preview.ts";
 
 const binary = process.env.GRAPH_CONTEXT_NODE;
 assert(binary, "Run the just recipe or set GRAPH_CONTEXT_NODE");
-const bench = process.argv[2] === "benchmark";
+const mode = process.argv[2];
 const root = await mkdtemp(join(tmpdir(), "hydradb-preview-"));
 const manifest = join(root, "principals.json");
 const guards = join(root, "guard");
@@ -26,7 +26,7 @@ await writeFile(join(root, "graph-token"), randomBytes(36).toString("base64url")
 let providerMode: "ok" | "fail" | "invalid" | "held" = "ok";
 let providerCalls = 0;
 let providerChunks = 0;
-let held: (() => void) | undefined;
+const held: (() => void)[] = [];
 const provider = httpServer(async (req, res) => {
   assert.equal(req.url, "/embeddings");
   assert.equal(req.method, "POST");
@@ -40,7 +40,7 @@ const provider = httpServer(async (req, res) => {
   const mode = providerMode;
   providerCalls++;
   providerChunks += body.input.length;
-  if (mode === "held") await new Promise<void>(resolve => { held = resolve; });
+  if (mode === "held") await new Promise<void>(resolve => { held.push(resolve); });
   res.setHeader("Content-Type", "application/json");
   if (mode === "fail") {
     res.writeHead(503).end('{"error":"fixture outage"}');
@@ -71,6 +71,7 @@ async function freePorts() {
 
 const [http, bolt, admin] = await freePorts();
 const url = `http://127.0.0.1:${http}`;
+const readMetrics = async () => (await fetch(`http://127.0.0.1:${admin}/metrics`)).text();
 const exec = promisify(execFile);
 const operator = (...args: string[]) => exec(process.execPath, ["examples/agent-context/operator.ts", manifest, guards, ...args]);
 const credential = async (name: string): Promise<Bundle> => JSON.parse(await readFile(join(root, `${name}.json`), "utf8"));
@@ -243,13 +244,12 @@ async function correct() {
     await alpha.submit("held", old);
     providerMode = "held";
     const oldRun = fails(alpha.run("held"), 409, "job_obsolete");
-    for (let i = 0; i < 100 && !held; i++) await sleep(10);
-    assert(held, "provider call must be pending");
+    for (let i = 0; i < 100 && !held.length; i++) await sleep(10);
+    assert.equal(held.length, 1, "provider call must be pending");
     await fails(alpha.run("held"), 409, "job_running");
     const next = { ...document("restricted", "managed", vector3), readers: ["alice"] };
     await ingest(alpha, "restricted", next);
-    held();
-    held = undefined;
+    held.pop()!();
     await oldRun;
     providerMode = "ok";
     assert.deepEqual((await bob.reader.search("v1", vector3)).results, []);
@@ -344,10 +344,174 @@ async function correct() {
     const ledger = JSON.parse(await readFile(path, "utf8"));
     assert.equal(ledger.confirmed, last.confirmed);
     assert.equal(ledger.pending, null);
+    assert.match(await readMetrics(), /graph_context_freshness_events_total\{event="intent_recovered"\} 1\b/);
   });
 }
 
-async function benchmark() {
+async function operational() {
+  await invite("alpha", "cell-0", 3, "alice", "alpha");
+  await invite("beta", "cell-1", 3, "alice", "beta");
+  await operator("grant", "alpha", "bob", join(root, "bob.json"));
+  await start();
+  const originalBundle = await credential("alpha");
+  let alpha = new PreviewClient(url, originalBundle);
+  const original = alpha;
+  const beta = new PreviewClient(url, await credential("beta"));
+  const bob = new PreviewClient(url, await credential("bob"));
+
+  const sensitive = "fixture-check-export-payload-is-not-a-metric";
+  const graphToken = await readFile(join(root, "graph-token"), "utf8");
+  const graph = async (query = "MATCH (a {id: 7})-[:FOLLOWS]->(b) RETURN b.id AS n") => {
+    const res = await fetch(`${url}/v1/graphs/default/query`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${graphToken}`, "X-Graph-Namespace": "preview-fixture", "Content-Type": "application/json" },
+      body: JSON.stringify({ query, cell_id: "cell-0" }),
+    });
+    const body = await res.json();
+    assert.equal(res.status, 200, JSON.stringify(body));
+    return body;
+  };
+  await graph("CREATE (a {id: 7})-[:FOLLOWS]->(b {id: 8})");
+
+  await check("owner export round-trips exact vectors; confirmed bulk deletion stays in the owner's scope", async () => {
+    const special = [1.000000000001, -0.5, 0.002];
+    await alpha.writer.put("a", fact(sensitive, special));
+    await alpha.writer.put("b", fact("beta in owner page"));
+    await bob.writer.put("a", fact("bob"));
+    await beta.writer.put("a", fact("separate project"));
+    const first = await alpha.export({ kind: "memory" });
+    assert(first.record?.kind === "memory" && first.record.key === "a");
+    assert.equal(first.record.text, sensitive);
+    assert.deepEqual(decodeExportVector(first.record), special);
+    assert.equal(typeof first.next_after, "string");
+    const second = await alpha.export({ kind: "memory", after: first.next_after as string });
+    assert(second.record?.kind === "memory" && second.record.key === "b");
+    await fails(alpha.writer.request("/v1/context/export", "POST", { kind: "memory" }), 403, "credential_access_forbidden");
+    await fails(alpha.reader.request("/v1/memories", "DELETE", { confirm: true }), 403, "credential_access_forbidden");
+    await fails(alpha.writer.request("/v1/memories", "DELETE", { confirm: false }), 400, "memory_delete_confirmation_required");
+    assert.deepEqual(await alpha.forgetAll(), { deleted: 2 });
+    assert.deepEqual(await alpha.forgetAll(), { deleted: 0 });
+    assert.deepEqual(await alpha.export({ kind: "memory" }), { record: null, next_after: null });
+    assert.equal((await bob.export({ kind: "memory" })).record?.text, "bob");
+    assert.equal((await beta.export({ kind: "memory" })).record?.text, "separate project");
+  });
+  await check("knowledge export is limited to visible active revisions; continuation never mixes revisions", async () => {
+    const first = {
+      ...document("export-v1", null, vector3),
+      chunks: [{ excerpt: "fixture public one", embedding: vector3 }, { excerpt: "fixture public two", embedding: [0, 1, 0] }],
+    };
+    await ingest(alpha, "export-v1", first);
+    const query = { kind: "knowledge", product_version: "v1", source_id: "guide" } as const;
+    const page = await bob.export(query);
+    const cursor = page.next_after;
+    assert(cursor !== null && typeof cursor === "object");
+    const next = await bob.export({ ...query, after: cursor });
+    assert(next.record?.kind === "knowledge" && next.record.revision === "export-v1" && next.record.chunk === 1);
+    assert.deepEqual(decodeExportVector(next.record), [0, 1, 0]);
+    assert.equal((await beta.export(query)).record, null);
+    const revised = { ...document("export-v2", "export-v1", vector3), readers: ["alice"] };
+    await alpha.submit("export-v2", revised);
+    await alpha.run("export-v2");
+    assert.equal((await bob.export(query)).record?.text, "fixture public one");
+    await publish(alpha, revised);
+    assert.equal((await bob.export({ ...query, after: cursor })).record, null);
+    await fails(alpha.export({ ...query, after: cursor }), 409, "export_revision_changed");
+    assert.equal((await alpha.export(query)).record?.text, "fixture passage export-v2");
+  });
+  await check("per-project context pause and resume leave graph HTTP and another project serving", async () => {
+    await operator("pause", "alpha");
+    try {
+      await fails(alpha.export({ kind: "memory" }), 503, "context_project_paused");
+      await fails(alpha.writer.put("disallowed", fact("x")), 503, "context_project_paused");
+      assert.equal((await beta.export({ kind: "memory" })).record?.text, "separate project");
+      assert.equal((await graph()).rows[0][0].value, 8);
+    } finally { await operator("resume", "alpha"); }
+    assert.deepEqual(await alpha.export({ kind: "memory" }), { record: null, next_after: null });
+    assert.equal((await graph()).rows[0][0].value, 8);
+    assert.match(await readMetrics(), /graph_context_requests_total\{operation="data_export",outcome="paused"\} 1\b/);
+  });
+  await check("eight real provider jobs fill admission; ninth gets a typed busy response; provider failure remains distinct", async () => {
+    for (let i = 0; i < 8; i++) {
+      await alpha.submit(`capacity-${i}`, { ...document("r1", null), source_id: `capacity-${i}` });
+    }
+    providerMode = "held";
+    const runs = Promise.all(Array.from({ length: 8 }, (_, i) => alpha.run(`capacity-${i}`)));
+    try {
+      for (let i = 0; i < 110 && held.length < 8; i++) await sleep(10);
+      assert.equal(held.length, 8, "provider jobs should occupy all eight admitted slots");
+      await fails(beta.reader.recall(vector3), 503, "context_busy");
+      assert.match(await readMetrics(), /\ngraph_context_in_flight 8\n/);
+      assert.equal((await graph()).rows[0][0].value, 8);
+    } finally {
+      held.splice(0).forEach(release => release());
+      await runs;
+      providerMode = "ok";
+    }
+    assert.match(await readMetrics(), /\ngraph_context_in_flight 0\n/);
+    const failing = document("outage", "export-v2");
+    await alpha.submit("ops-outage", failing);
+    providerMode = "fail";
+    await fails(alpha.run("ops-outage"), 502, "embedding_provider_unavailable");
+    providerMode = "ok";
+    assert.equal((await alpha.reader.search("v1", vector3)).results[0].text, "fixture passage export-v2");
+    const metrics = await readMetrics();
+    assert.match(metrics, /graph_context_requests_total\{operation="memory_recall",outcome="busy"\} 1\b/);
+    assert.match(metrics, /graph_context_requests_total\{operation="knowledge_ingest",outcome="provider"\} 1\b/);
+    assert.match(metrics, /graph_context_request_seconds_bucket\{operation="knowledge_search",le="0.5"\}/);
+    assert.match(metrics, /graph_context_requests_total\{operation="memory_delete",outcome="ok"\} 2\b/);
+    for (const value of [sensitive, originalBundle.read, originalBundle.write, graphToken, "capacity-0", "export-v2"]) {
+      assert(!metrics.includes(value), "metrics must not expose data or credentials");
+    }
+  });
+  await check("stale-store fencing covers export and bulk deletion; compatible restore reopens without reviving data", async () => {
+    await alpha.writer.put("must-not-reappear", fact(sensitive));
+    await stop!();
+    await cp(store, join(root, "old-data"), { recursive: true });
+    await start();
+    await operator("rotate", "alpha", "alice", join(root, "rotated.json"));
+    alpha = new PreviewClient(url, await credential("rotated"));
+    await operator("revoke", "alpha", "bob");
+    assert.deepEqual(await alpha.forgetAll(), { deleted: 1 });
+    await alpha.deleteSource("v1", "guide");
+    await stop!();
+    await rename(store, join(root, "current-data"));
+    await rename(join(root, "old-data"), store);
+    await rm(cache, { recursive: true });
+    const staleStart = performance.now();
+    await start();
+    await fails(original.export({ kind: "memory" }), 401, "invalid_credentials");
+    await fails(bob.export({ kind: "memory" }), 401, "invalid_credentials");
+    await fails(alpha.export({ kind: "memory" }), 503, "preview_freshness_unavailable");
+    await fails(alpha.export({ kind: "knowledge", product_version: "v1", source_id: "guide" }), 503, "preview_freshness_unavailable");
+    await fails(alpha.forgetAll(), 503, "preview_freshness_unavailable");
+    const staleMs = performance.now() - staleStart;
+    const staleMetrics = await readMetrics();
+    assert.match(staleMetrics, /graph_context_freshness_events_total\{event="snapshot_mismatch"\} [1-9]\d*\b/);
+    assert.match(staleMetrics, /graph_context_freshness_events_total\{event="read_retry"\} [1-9]\d*\b/);
+    assert.match(staleMetrics, /graph_context_requests_total\{operation="data_export",outcome="stale"\} 2\b/);
+    assert.equal((await beta.export({ kind: "memory" })).record?.text, "separate project");
+    assert.equal((await graph()).rows[0][0].value, 8);
+    await stop!();
+    await rm(store, { recursive: true });
+    await rename(join(root, "current-data"), store);
+    await rm(cache, { recursive: true });
+    const recoveryStart = performance.now();
+    await start();
+    assert.equal((await alpha.export({ kind: "memory" })).record, null);
+    assert.equal((await alpha.export({ kind: "knowledge", product_version: "v1", source_id: "guide" })).record, null);
+    await fails(original.export({ kind: "memory" }), 401, "invalid_credentials");
+    console.log(JSON.stringify({ drill: "restore", stale_rejection_ms: +staleMs.toFixed(2),
+      current_reopen_ms: +(performance.now() - recoveryStart).toFixed(2) }));
+    const ledger = join(guards, "alpha.json");
+    await rename(ledger, `${ledger}.missing`);
+    try {
+      await fails(alpha.export({ kind: "memory" }), 503, "preview_freshness_unavailable");
+      assert.match(await readMetrics(), /graph_context_freshness_events_total\{event="guard_unavailable"\} 1\b/);
+    } finally { await rename(`${ledger}.missing`, ledger); }
+  });
+}
+
+async function setupCapacity() {
   await invite("alpha", "cell-0", 1536, "alice", "alpha");
   await start();
   const alpha = new PreviewClient(url, await credential("alpha"));
@@ -373,7 +537,11 @@ async function benchmark() {
   await alpha.run("overflow");
   await fails(publish(alpha, overflow), 422, "preview_active_chunk_limit");
   for (let i = 0; i < 128; i++) await alpha.writer.put(`fact-${i}`, fact("fixture fact", embedding(i)));
+  return { alpha, embedding };
+}
 
+async function benchmark() {
+  const { alpha, embedding } = await setupCapacity();
   const samples = 32;
   for (const [workload, count] of [["knowledge", 512], ["memory", 128]] as const) {
     for (const concurrency of [1, 4, 8]) {
@@ -400,9 +568,77 @@ async function benchmark() {
   }
 }
 
+async function mixed() {
+  const { alpha, embedding } = await setupCapacity();
+  const observations = { memory: [] as number[], knowledge: [] as number[] };
+  const degraded = { memory: 0, knowledge: 0 };
+  const attempts = { memory: 0, knowledge: 0 };
+  const rpsStart = performance.now();
+  const tasks = [
+    ...(["memory", "knowledge"] as const).flatMap(workload => [0, 1].map(lane => async () => {
+      for (let i = 0; i < 32; i++) {
+        const start = performance.now();
+        const vector = embedding(9000 + 32 * lane + i);
+        attempts[workload]++;
+        try {
+          const result = workload === "memory" ? await alpha.reader.recall(vector, 10) : await alpha.reader.search("v1", vector, 10);
+          assert.equal(result.results.length, 10);
+          observations[workload].push(performance.now() - start);
+        } catch (error) {
+          if (!(error instanceof ContextHttpError && error.status === 503
+            && ["preview_freshness_unavailable", "visibility_changed_retry"].includes(error.code ?? ""))) throw error;
+          degraded[workload]++;
+        }
+      }
+    })),
+    async () => {
+      for (let i = 0; i < 12; i++) {
+        await alpha.writer.forget("fact-0");
+        if (i < 11) await alpha.writer.put("fact-0", fact("fixture rewritten fact", embedding(i)));
+        await sleep(60);
+      }
+    },
+    async () => {
+      for (let i = 0; i < 6; i++) {
+        const doc = {
+          ...document(`mixed-${i}`, i === 0 ? "r1" : `mixed-${i - 1}`, vector(1536)), source_id: "doc-0",
+          chunks: Array.from({ length: 64 }, (_, j) => ({
+            excerpt: `fixture mixed passage ${i} ${j}`, embedding: embedding(600 * i + j),
+          })),
+        };
+        await ingest(alpha, `mixed-${i}`, doc);
+        await sleep(80);
+      }
+    },
+  ];
+  await Promise.all(tasks.map(task => task()));
+  const readAfter = await alpha.reader.recall(embedding(10), 32);
+  assert(!readAfter.results.some(row => row.kind === "memory" && row.key === "fact-0"));
+  assert.notEqual((await alpha.list()).results[0]?.key, "fact-0");
+  const published = await alpha.export({ kind: "knowledge", product_version: "v1", source_id: "doc-0" });
+  assert(published.record?.kind === "knowledge" && published.record.revision === "mixed-5");
+  for (const workload of ["memory", "knowledge"] as const) {
+    const times = observations[workload].sort((a, b) => a - b);
+    assert(times.length, `no successful ${workload} reads during the mixed fixture`);
+    const p = (n: number) => +times[Math.ceil(times.length * n) - 1].toFixed(2);
+    console.log(JSON.stringify({ workload, reads: attempts[workload], success: times.length, freshness_rejected: degraded[workload],
+      dimensions: 1536, concurrent_clients: 6, memory_deletes: 12, memory_puts: 11, replacements: 6,
+      p50_ms: p(.50), p95_ms: p(.95), p99_ms: p(.99), wall_ms: +(performance.now() - rpsStart).toFixed(2) }));
+    assert(p(.95) < 500);
+  }
+  const metrics = await readMetrics();
+  const retries = Number(/graph_context_freshness_events_total\{event="read_retry"\} (\d+)\b/.exec(metrics)?.[1] ?? "0");
+  console.log(JSON.stringify({ measurement: "mixed_snapshot_retries", retries }));
+}
+
 try {
   await operator("init", `http://127.0.0.1:${providerAddress.port}/embeddings`);
-  if (bench) await benchmark();
+  if (mode === "benchmark") await benchmark();
+  else if (mode === "mixed") await mixed();
+  else if (mode === "ops") {
+    await operational();
+    console.log(`agent-context-ops-ok (${checks} checks)`);
+  }
   else {
     await correct();
     console.log(`agent-context-preview-ok (${checks} checks)`);
@@ -411,7 +647,7 @@ try {
   console.error(log);
   throw error;
 } finally {
-  held?.();
+  for (const release of held.splice(0)) release();
   provider.close();
   try { await stop?.(); }
   finally { await rm(root, { recursive: true, force: true }); }

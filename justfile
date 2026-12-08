@@ -279,6 +279,14 @@ bench-agent-context-preview:
     cargo build --release --locked --features server-runtime --bin graph-node
     GRAPH_CONTEXT_NODE="{{target_directory}}/release/graph-node" node examples/agent-context/check-preview.ts benchmark
 
+test-agent-context-ops:
+    cargo build --locked --features server-runtime --bin graph-node
+    GRAPH_CONTEXT_NODE="{{target_directory}}/debug/graph-node" node examples/agent-context/check-preview.ts ops
+
+bench-agent-context-mixed:
+    cargo build --release --locked --features server-runtime --bin graph-node
+    GRAPH_CONTEXT_NODE="{{target_directory}}/release/graph-node" node examples/agent-context/check-preview.ts mixed
+
 # Build the graph-node binary with the DataFusion Cypher route enabled. This is
 # intentionally a build-only harness recipe: the default runtime and indexer
 # builds remain unchanged, while integration tests can launch this exact binary

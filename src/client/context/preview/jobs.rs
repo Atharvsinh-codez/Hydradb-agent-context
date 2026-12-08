@@ -170,7 +170,7 @@ pub(super) async fn submit(
     };
     let key = job_key(project, &id);
     let view = state
-        .write(project, |txn| async move {
+        .write(project, Change::Metadata, |txn| async move {
             if let Some(existing) = find_job(&txn, &key).await? {
                 let existing = existing.if_owned(owner)?;
                 return if existing.input_hash == input_hash {
@@ -216,8 +216,10 @@ pub(super) async fn status(
     let project = &principal.project;
     let owner = principal.subject.as_str();
     let key = job_key(project, &id);
+    let key = key.as_str();
+    let id = id.as_str();
     let view = state
-        .read(project, |snapshot| async move {
+        .read(project, Fence::Receipt, |snapshot| async move {
             if !check_snapshot(&snapshot, project).await? {
                 return Err(NOT_FOUND);
             }
@@ -225,7 +227,7 @@ pub(super) async fn status(
                 .get_with_options(key.as_bytes(), &remote_read_options())
                 .await?
                 .ok_or(NOT_FOUND)?;
-            Ok(decode::<Job>(&bytes)?.if_owned(owner)?.view(id))
+            Ok(decode::<Job>(&bytes)?.if_owned(owner)?.view(id.to_owned()))
         })
         .await?;
     Ok(Json(view))
@@ -243,7 +245,7 @@ pub(super) async fn run(
     let key = job_key(project, &id);
     let adapter = state.preview.as_ref().and_then(|preview| preview.adapter.as_ref());
     let job = state
-        .write(project, |txn| async {
+        .write(project, Change::Metadata, |txn| async {
             let txn: DbTransaction = txn;
             let mut job = find_job(&txn, &key).await?.ok_or(NOT_FOUND)?.if_owned(owner)?;
             if job.phase == Phase::Staged {
@@ -290,7 +292,7 @@ pub(super) async fn run(
     };
     let attempt = job.attempts;
     let view = state
-        .write(project, |txn| async move {
+        .write(project, Change::Metadata, |txn| async move {
             let mut job = find_job(&txn, &key).await?.ok_or(NOT_FOUND)?.if_owned(owner)?;
             if job.phase != Phase::Running || job.attempts != attempt {
                 return Err(OBSOLETE);

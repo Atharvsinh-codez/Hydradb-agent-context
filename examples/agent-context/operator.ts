@@ -3,11 +3,11 @@ import { mkdir, open, readFile, rename, rmdir, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 type Key = { subject: string; access: "read" | "write"; token_sha256: string; publish_knowledge?: boolean };
-type Project = { project: string; cell: string; model: string; dimension: number; principals: Key[] };
+type Project = { project: string; cell: string; model: string; dimension: number; principals: Key[]; paused?: boolean };
 type Manifest = { projects: Project[]; embedding_adapter?: { endpoint: string; token_file?: string } };
 
 const [file, guards, command, ...args] = process.argv.slice(2);
-if (!file || !guards || !command) throw new Error("Usage: operator.ts MANIFEST GUARD_DIR init|invite|grant|rotate|revoke …");
+if (!file || !guards || !command) throw new Error("Usage: operator.ts MANIFEST GUARD_DIR init|invite|grant|rotate|revoke|pause|resume …");
 const id = (s: string | undefined) => !!s && s !== "." && s !== ".." && /^[A-Za-z0-9_.-]{1,96}$/.test(s);
 
 async function writeNew(path: string, value: unknown) {
@@ -78,6 +78,9 @@ if (command === "init") {
       await syncDirectory(guards);
       await issue(invited, subject, bundle, publisher === "publisher");
       manifest.projects.push(invited);
+    } else if (command === "pause" || command === "resume") {
+      if (!project || args.length !== 1) throw new Error(`${command} PROJECT`);
+      project.paused = command === "pause";
     } else {
       const [, subject, bundle, publisher] = args;
       if (!project || !id(subject)) throw new Error("Unknown project or invalid subject");

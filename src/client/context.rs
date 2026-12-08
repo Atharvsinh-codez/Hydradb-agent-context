@@ -1,3 +1,4 @@
+mod ops;
 mod preview;
 mod storage;
 
@@ -39,6 +40,8 @@ struct ProjectConfig {
     model: String,
     dimension: usize,
     principals: Vec<PrincipalConfig>,
+    #[serde(default)]
+    paused: bool,
 }
 
 #[derive(Deserialize)]
@@ -77,6 +80,7 @@ struct Project {
     cell: String,
     prefix: String,
     collection: Collection,
+    paused: bool,
 }
 
 struct Principal {
@@ -158,6 +162,7 @@ fn parse_config(
             || !model_id(&config.model)
             || !(1..=if preview { preview::MAX_DIMENSIONS } else { MAX_DIMENSION }).contains(&config.dimension)
             || (!preview && config.principals.is_empty())
+            || (!preview && config.paused)
             || principals.len() + config.principals.len() > 256
         {
             return Err(invalid(
@@ -177,6 +182,7 @@ fn parse_config(
                 model: config.model,
                 dimension: config.dimension,
             },
+            paused: config.paused,
         });
         for entry in config.principals {
             let hash = parse_hash(&entry.token_sha256).ok_or_else(|| invalid("invalid token digest"))?;
@@ -202,6 +208,7 @@ fn parse_config(
 }
 
 fn routes(node: Arc<ScopedRoutedGraphCluster>, principals: Principals, preview: Option<preview::Preview>) -> Router {
+    ops::initialize();
     let state = Arc::new(Context {
         node,
         principals,
@@ -262,7 +269,9 @@ impl Error {
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        (self.0, Json(serde_json::json!({"error": self.1}))).into_response()
+        let mut response = (self.0, Json(serde_json::json!({"error": self.1}))).into_response();
+        response.extensions_mut().insert(ops::ErrorCode(self.1));
+        response
     }
 }
 
@@ -294,6 +303,7 @@ fn lookup(principals: &Principals, hash: &[u8; 32]) -> Option<Arc<Principal>> {
 }
 
 async fn guard(State((state, budget, required)): State<(Arc<Context>, Duration, Access)>, mut request: Request, next: Next) -> Response {
+    let sample = ops::RequestSample::start(&request);
     let mut headers = request.headers().get_all(header::AUTHORIZATION).iter();
     let token = headers
         .next()
@@ -319,12 +329,14 @@ async fn guard(State((state, budget, required)): State<(Arc<Context>, Duration, 
                     .insert(header::WWW_AUTHENTICATE, header::HeaderValue::from_static("Bearer"));
                 response
             }
+            Some(principal) if principal.project.paused => preview::PROJECT_PAUSED.into_response(),
             Some(principal) if principal.access.is_some_and(|access| access != required) => {
                 Error(StatusCode::FORBIDDEN, "credential_access_forbidden").into_response()
             }
             Some(principal) => match Arc::clone(&state.admission).try_acquire_owned() {
                 Err(_) => Error(StatusCode::SERVICE_UNAVAILABLE, "context_busy").into_response(),
                 Ok(_permit) => {
+                    let _admitted = ops::InFlight::enter();
                     let deadline = Instant::now() + budget;
                     let validated = Arc::clone(&principal);
                     request.extensions_mut().insert(principal);
@@ -348,7 +360,12 @@ async fn guard(State((state, budget, required)): State<(Arc<Context>, Duration, 
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+    sample.finish(&response);
     response
+}
+
+pub fn append_agent_context_metrics(output: &mut String) {
+    ops::append(output);
 }
 
 fn bounded_response(value: &impl Serialize) -> Result<Response> {

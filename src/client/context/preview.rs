@@ -12,8 +12,9 @@ mod jobs;
 pub(super) const MAX_DIMENSIONS: usize = 1536;
 pub(super) const MAX_ACTIVE_CHUNKS: usize = 512;
 pub(super) const MAX_MEMORY_SLOTS: usize = 128;
-const GUARD_UNAVAILABLE: Error = Error(StatusCode::SERVICE_UNAVAILABLE, "preview_freshness_unavailable");
+pub(super) const GUARD_UNAVAILABLE: Error = Error(StatusCode::SERVICE_UNAVAILABLE, "preview_freshness_unavailable");
 const AUTH_UNAVAILABLE: Error = Error(StatusCode::SERVICE_UNAVAILABLE, "preview_credentials_unavailable");
+pub(super) const PROJECT_PAUSED: Error = Error(StatusCode::SERVICE_UNAVAILABLE, "context_project_paused");
 
 pub(super) struct Preview {
     directory: ObjectStoreNodeDirectory,
@@ -30,6 +31,56 @@ struct Watermark {
     cell: String,
     confirmed: Option<String>,
     pending: Option<String>,
+    #[serde(default)]
+    pending_change: Option<Change>,
+    #[serde(default)]
+    memory_floor: Option<String>,
+    #[serde(default)]
+    knowledge_floor: Option<String>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Change {
+    Memory,
+    Knowledge,
+    Metadata,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Fence {
+    Memory,
+    Knowledge,
+    Receipt,
+}
+
+impl Watermark {
+    fn confirm(&mut self) {
+        let marker = self.pending.take();
+        match self.pending_change.take() {
+            Some(Change::Memory) => self.memory_floor = marker.clone(),
+            Some(Change::Knowledge) => self.knowledge_floor = marker.clone(),
+            Some(Change::Metadata) => {}
+            None => {
+                self.memory_floor = marker.clone();
+                self.knowledge_floor = marker.clone();
+            }
+        }
+        self.confirmed = marker;
+    }
+
+    fn floor(&self, kind: Fence) -> Option<&str> {
+        match kind {
+            Fence::Memory => self.memory_floor.as_deref(),
+            Fence::Knowledge => self.knowledge_floor.as_deref(),
+            Fence::Receipt => self.confirmed.as_deref(),
+        }
+    }
+}
+
+pub(super) struct ReadProof {
+    kind: Fence,
+    floor: Option<String>,
 }
 
 impl Preview {
@@ -71,6 +122,9 @@ impl Preview {
         let current = self
             .authenticate(hash)?
             .ok_or(Error(StatusCode::UNAUTHORIZED, "invalid_credentials"))?;
+        if current.project.paused {
+            return Err(PROJECT_PAUSED);
+        }
         if current.project.prefix != principal.project.prefix
             || current.project.collection != principal.project.collection
             || current.subject != principal.subject
@@ -87,10 +141,23 @@ impl Preview {
     }
 
     fn watermark(&self, project: &Project) -> Result<Watermark> {
+        let water = self.load_watermark(project);
+        if water.is_err() {
+            ops::freshness(ops::Freshness::GuardUnavailable);
+        }
+        water
+    }
+
+    fn load_watermark(&self, project: &Project) -> Result<Watermark> {
         let path = self.watermark_path(project);
         let bytes = bounded_file(&path).map_err(|_| GUARD_UNAVAILABLE)?;
         let water: Watermark = serde_json::from_slice(&bytes).map_err(|_| GUARD_UNAVAILABLE)?;
-        if water.cell != project.cell || water.confirmed.iter().chain(water.pending.iter()).any(|v| parse_hash(v).is_none()) {
+        if water.cell != project.cell
+            || [&water.confirmed, &water.pending, &water.memory_floor, &water.knowledge_floor]
+                .into_iter()
+                .filter_map(Option::as_ref)
+                .any(|v| parse_hash(v).is_none())
+        {
             return Err(GUARD_UNAVAILABLE);
         }
         Ok(water)
@@ -109,6 +176,7 @@ impl Preview {
         })();
         if wrote.is_err() {
             let _ = fs::remove_file(&temp);
+            ops::freshness(ops::Freshness::GuardUnavailable);
             return Err(GUARD_UNAVAILABLE);
         }
         Ok(())
@@ -119,28 +187,36 @@ impl Preview {
         let marker = read_txn_remote(txn, &marker_key(project)).await?;
         if let Some(pending) = &watermark.pending {
             if marker.as_deref() == Some(pending.as_bytes()) {
-                watermark.confirmed = watermark.pending.take();
+                watermark.confirm();
                 self.save(project, &watermark)?;
+                ops::freshness(ops::Freshness::IntentRecovered);
             }
         }
         if marker.as_deref() != watermark.confirmed.as_deref().map(str::as_bytes) || (marker.is_none() && has_binding) {
+            ops::freshness(ops::Freshness::SnapshotMismatch);
             return Err(GUARD_UNAVAILABLE);
         }
         Ok(())
     }
 
-    pub(super) async fn commit(&self, project: &Project, txn: DbTransaction) -> Result<()> {
+    pub(super) async fn commit(&self, project: &Project, txn: DbTransaction, change: Change) -> Result<()> {
         let mut watermark = self.watermark(project)?;
         let marker = random_id()?;
         txn.put(marker_key(project).as_bytes(), marker.as_bytes())?;
         watermark.pending = Some(marker);
+        watermark.pending_change = Some(change);
         self.save(project, &watermark)?;
         hydradb_graph_slate::commit_txn_strict(txn, true).await?;
-        watermark.confirmed = watermark.pending.take();
+        watermark.confirm();
         self.save(project, &watermark)
     }
 
-    pub(super) async fn validate_snapshot(&self, project: &Project, snapshot: &GraphStorageSnapshot) -> Result<()> {
+    pub(super) async fn prove_snapshot(
+        &self,
+        project: &Project,
+        snapshot: &GraphStorageSnapshot,
+        kind: Fence,
+    ) -> Result<Option<ReadProof>> {
         let marker = snapshot
             .get_with_options(marker_key(project).as_bytes(), &remote_read_options())
             .await?;
@@ -152,7 +228,19 @@ impl Preview {
                     .await?
                     .is_some())
         {
-            return Err(GUARD_UNAVAILABLE);
+            ops::freshness(ops::Freshness::SnapshotMismatch);
+            return Ok(None);
+        }
+        Ok(Some(ReadProof {
+            kind,
+            floor: watermark.floor(kind).map(str::to_owned),
+        }))
+    }
+
+    pub(super) fn verify_read(&self, project: &Project, proof: ReadProof) -> Result<()> {
+        let watermark = self.watermark(project)?;
+        if watermark.floor(proof.kind) != proof.floor.as_deref() {
+            return Err(Error(StatusCode::SERVICE_UNAVAILABLE, "visibility_changed_retry"));
         }
         Ok(())
     }
@@ -277,12 +365,41 @@ pub(super) fn routes(search: Router<Arc<Context>>, writes: Router<Arc<Context>>)
     (
         search
             .route("/v1/memories", get(list))
+            .route("/v1/context/export", post(export))
             .route("/v1/knowledge/jobs/{id}", get(jobs::status)),
         writes
+            .route("/v1/memories", delete(delete_memories))
             .route("/v1/knowledge/jobs/{id}", axum::routing::put(jobs::submit))
             .route("/v1/knowledge/jobs/{id}/run", post(jobs::run))
             .route("/v1/knowledge/sources/{version}/{source}", delete(jobs::delete)),
     )
+}
+
+async fn export(
+    State(state): State<Arc<Context>>,
+    Extension(principal): Extension<Arc<Principal>>,
+    Extension(deadline): Extension<Instant>,
+    Json(input): Json<storage::ExportInput>,
+) -> Result<Response> {
+    state.export_context(&principal, input, deadline).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForgetAll {
+    confirm: bool,
+}
+
+async fn delete_memories(
+    State(state): State<Arc<Context>>,
+    Extension(principal): Extension<Arc<Principal>>,
+    Json(input): Json<ForgetAll>,
+) -> Result<Response> {
+    if !input.confirm {
+        return Err(Error::bad("memory_delete_confirmation_required"));
+    }
+    let deleted = state.delete_memories(&principal).await?;
+    bounded_response(&serde_json::json!({ "deleted": deleted }))
 }
 
 async fn list(
