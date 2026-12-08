@@ -243,6 +243,14 @@ async fn run_node(
     };
     let memory_config = config.graph_memory_config();
     let directory = ObjectStoreNodeDirectory::new(config.cells.iter().cloned(), config.bolt_node_addresses.keys().cloned())?;
+    let context_config = match std::env::var("GRAPH_AGENT_CONTEXT") {
+        Err(std::env::VarError::NotPresent) => None,
+        Ok(value) if value == "false" => None,
+        Ok(value) if value == "true" => Some(std::fs::read(
+            std::env::var_os("GRAPH_AGENT_CONTEXT_PRINCIPALS_FILE").ok_or("missing GRAPH_AGENT_CONTEXT_PRINCIPALS_FILE")?,
+        )?),
+        _ => return Err("GRAPH_AGENT_CONTEXT must be true or false".into()),
+    };
     // One placement handle for the whole process, cloned into the routed
     // cluster and the Bolt routing provider. A second handle over the same
     // store would be a second live set, and rendezvous only converges while
@@ -389,13 +397,17 @@ async fn run_node(
     let buddy_wal_feed = buddy_wal_metrics
         .as_ref()
         .map(|metrics| buddy_wal::feed_routes(&node, &token, Arc::clone(metrics)));
+    let context = match context_config {
+        Some(file) => hydradb::agent_context_routes(Arc::clone(&node), &directory, &token, &file)?,
+        None => axum::Router::new(),
+    };
     let listeners = ClientListeners::bind(
         ClientListenerAddrs::from(&config),
         &service,
         bolt_config,
         http_config,
         tls_provider,
-        move |stopping| buddy_wal_feed.map_or_else(axum::Router::new, |feed| feed(stopping)),
+        move |stopping| context.merge(buddy_wal_feed.map_or_else(axum::Router::new, |feed| feed(stopping))),
     )
     .await?;
 

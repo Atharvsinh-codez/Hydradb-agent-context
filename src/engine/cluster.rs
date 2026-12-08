@@ -552,6 +552,16 @@ impl RoutedGraphCluster {
         })
     }
 
+    #[cfg(feature = "http-api")]
+    pub(crate) fn holds_context_writer(&self, cell_id: &str, epoch: u64) -> bool {
+        self.writer_gate.is_open()
+            && self
+                .writer_leases
+                .as_ref()
+                .is_some_and(|leases| leases.holds_valid_local(&self.scope, cell_id, &self.local_node_id))
+            && self.shard(cell_id).is_ok_and(|shard| shard.storage.writer_epoch() == Some(epoch))
+    }
+
     /// The gate every routed write passes through, and the one branch that ends
     /// the writer duel.
     ///
