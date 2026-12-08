@@ -7,20 +7,32 @@ type Result = { text: string; score: number } & (
   | { kind: "knowledge"; source_id: string; source_uri: string; product_version: string; revision: string; chunk: number }
 );
 
+export type TransportOptions = { allowLoopbackHttp?: boolean };
+
 export class ContextClient {
-  private url: string;
+  private url: URL;
   private credential: string;
   private model: string;
 
-  constructor(url: string, credential: string, model: string) {
-    this.url = url;
+  constructor(url: string, credential: string, model: string, { allowLoopbackHttp = false }: TransportOptions = {}) {
+    const base = new URL(url);
+    const loopback = allowLoopbackHttp && /^http:\/\/(?:127\.0\.0\.1|\[::1\])(?::\d+)?(?:[/?#]|$)/.test(url);
+    if (base.username || base.password || (base.protocol !== "https:" && !loopback)) {
+      throw new Error("HydraDB requires HTTPS unless literal loopback development HTTP is explicitly enabled");
+    }
+    this.url = base;
     this.credential = credential;
     this.model = model;
   }
 
   async request<T>(path: string, method: string, body?: unknown): Promise<T> {
-    const response = await fetch(new URL(path, this.url), {
+    const target = new URL(path, this.url);
+    if (target.protocol !== this.url.protocol || target.origin !== this.url.origin || target.username || target.password) {
+      throw new Error("HydraDB requests must stay on the configured origin");
+    }
+    const response = await fetch(target, {
       method,
+      redirect: "error",
       headers: {
         Authorization: `Bearer ${this.credential}`,
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
@@ -81,11 +93,11 @@ type Input = {
   query_embedding: Embedding;
 };
 
-export async function memoryWorkflow(url: string, verifiedSubjectCredential: string, input: Input) {
+export async function memoryWorkflow(url: string, verifiedSubjectCredential: string, input: Input, transport?: TransportOptions) {
   const { key, text, correction, source, embedding, corrected_embedding } = input.memory;
-  const existingSession = new ContextClient(url, verifiedSubjectCredential, input.model);
+  const existingSession = new ContextClient(url, verifiedSubjectCredential, input.model, transport);
   await existingSession.put(key, { text, source, embedding });
-  const newSession = new ContextClient(url, verifiedSubjectCredential, input.model);
+  const newSession = new ContextClient(url, verifiedSubjectCredential, input.model, transport);
   const recalled = await newSession.recall(input.query_embedding);
   await newSession.put(key, { text: correction, source, embedding: corrected_embedding });
   const corrected = await newSession.recall(input.query_embedding);
@@ -94,9 +106,9 @@ export async function memoryWorkflow(url: string, verifiedSubjectCredential: str
   return { recalled, corrected, forgotten };
 }
 
-export async function knowledgeWorkflow(url: string, publisherCredential: string, verifiedSubjectCredential: string, input: Input) {
-  const publisher = new ContextClient(url, publisherCredential, input.model);
-  const reader = new ContextClient(url, verifiedSubjectCredential, input.model);
+export async function knowledgeWorkflow(url: string, publisherCredential: string, verifiedSubjectCredential: string, input: Input, transport?: TransportOptions) {
+  const publisher = new ContextClient(url, publisherCredential, input.model, transport);
+  const reader = new ContextClient(url, verifiedSubjectCredential, input.model, transport);
   const { product_version, source_id, revision } = input.document;
   await publisher.ingest(input.document);
   await publisher.publish({ product_version, source_id, revision, expected_active: null });
@@ -110,8 +122,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     throw new Error("Supply input.json and HYDRADB_URL, HYDRADB_SUBJECT_TOKEN, HYDRADB_PUBLISHER_TOKEN");
   }
   const input: Input = JSON.parse(await readFile(file, "utf8"));
+  const transport = { allowLoopbackHttp: process.env.HYDRADB_ALLOW_LOOPBACK_HTTP === "true" };
   console.log(JSON.stringify({
-    memory: await memoryWorkflow(HYDRADB_URL, HYDRADB_SUBJECT_TOKEN, input),
-    knowledge: await knowledgeWorkflow(HYDRADB_URL, HYDRADB_PUBLISHER_TOKEN, HYDRADB_SUBJECT_TOKEN, input),
+    memory: await memoryWorkflow(HYDRADB_URL, HYDRADB_SUBJECT_TOKEN, input, transport),
+    knowledge: await knowledgeWorkflow(HYDRADB_URL, HYDRADB_PUBLISHER_TOKEN, HYDRADB_SUBJECT_TOKEN, input, transport),
   }, null, 2));
 }

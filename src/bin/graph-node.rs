@@ -133,6 +133,18 @@ fn install_trace_context_bridge() {
 fn install_trace_context_bridge() {}
 
 fn main() -> RuntimeResult<()> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == "--check-agent-context-manifest") {
+        let path = args.next().ok_or("missing principal manifest path")?;
+        if args.next().is_some() {
+            return Err("expected only the principal manifest path".into());
+        }
+        let config = RuntimeConfig::from_env()?;
+        let directory = ObjectStoreNodeDirectory::new(config.cells.iter().cloned(), config.bolt_node_addresses.keys().cloned())?;
+        hydradb::validate_agent_context_preview_manifest(&directory, &config.read_auth_token()?, std::path::Path::new(&path))?;
+        println!("agent-context manifest valid");
+        return Ok(());
+    }
     // Ahead of the subscriber on purpose: `--version` is asked from a shell,
     // usually `docker run --rm <image> --version` against an image nobody can
     // otherwise identify, and the answer has to be one plain block on stdout

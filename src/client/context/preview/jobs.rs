@@ -1,5 +1,7 @@
 use super::*;
-use crate::client::context::storage::{active, check_snapshot, count, decode, encode, Active, Evidence, Record, Stage};
+use crate::client::context::storage::{
+    active, check_snapshot, count, decode, encode, source_acl, Active, Evidence, Record, SourceAcl, Stage,
+};
 
 const JOB_LIMIT: usize = 128;
 const PROVIDER_CHUNK_BUDGET: usize = 512;
@@ -18,7 +20,14 @@ pub(super) struct Input {
     source_uri: String,
     model: String,
     readers: Option<Vec<String>>,
+    sharing: Option<Sharing>,
     chunks: Vec<Chunk>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Sharing {
+    Project,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -43,12 +52,18 @@ impl Input {
         if !(1..=MAX_CHUNKS).contains(&self.chunks.len()) {
             return Err(Error::capacity("chunk_count_limit"));
         }
+        if self.sharing.is_some() && self.readers.is_some() {
+            return Err(Error::bad("ambiguous_source_policy"));
+        }
         if let Some(readers) = &mut self.readers {
             if readers.len() > 32 {
                 return Err(Error::capacity("source_reader_limit"));
             }
             for reader in readers.iter() {
                 require_id(reader)?;
+                if !project.subject_ids.contains(reader) {
+                    return Err(Error::bad("unknown_source_reader"));
+                }
             }
             readers.sort_unstable();
             readers.dedup();
@@ -86,6 +101,8 @@ struct Job {
     input_hash: [u8; 32],
     byo_bits: Option<Vec<Vec<u64>>>,
     stamp: Option<String>,
+    #[serde(default)]
+    acl: Option<SourceAcl>,
     phase: Phase,
     attempts: usize,
     claim_until_ms: u64,
@@ -119,6 +136,9 @@ impl Job {
             != self.stamp
         {
             return Err(OBSOLETE);
+        }
+        if self.acl.is_none() {
+            return Err(Error::conflict("revision_policy_required"));
         }
         Ok(())
     }
@@ -184,6 +204,14 @@ pub(super) async fn submit(
             if head.as_ref().and_then(Active::revision) != input.expected_active.as_deref() {
                 return Err(Error::conflict("active_revision_mismatch"));
             }
+            let acl = match (&input.readers, &input.sharing) {
+                (Some(readers), None) => SourceAcl::Restricted(readers.clone()),
+                (None, Some(Sharing::Project)) => SourceAcl::Project,
+                (None, None) => source_acl(&txn, &base, &input.source_id, head.as_ref())
+                    .await?
+                    .unwrap_or_else(|| SourceAcl::Restricted(vec![owner.to_owned()])),
+                _ => return Err(CORRUPT),
+            };
             let count_key = format!("{}preview/job_count", project.prefix);
             let jobs = count(&txn, &count_key).await?;
             if jobs >= JOB_LIMIT {
@@ -195,6 +223,7 @@ pub(super) async fn submit(
                 input_hash,
                 byo_bits,
                 stamp: head.as_ref().map(Active::stamp),
+                acl: Some(acl),
                 phase: Phase::Pending,
                 attempts: 0,
                 claim_until_ms: 0,
@@ -329,6 +358,7 @@ async fn stage(project: &Project, job: &Job, txn: &DbTransaction, vectors: Vec<V
     if vectors.len() != input.chunks.len() {
         return Err(CORRUPT);
     }
+    let acl = job.acl.clone().ok_or(CORRUPT)?;
     let records = input
         .chunks
         .iter()
@@ -346,11 +376,12 @@ async fn stage(project: &Project, job: &Job, txn: &DbTransaction, vectors: Vec<V
                 },
                 vector,
             )
-            .restrict(input.readers.clone())
+            .restrict(acl.readers().map(<[String]>::to_vec))
         })
         .collect();
     let bytes = encode(&Stage {
         stamp: job.stamp.clone(),
+        acl: Some(acl),
         records,
     })?;
     if let Some(previous) = read_txn_remote(txn, &key).await? {

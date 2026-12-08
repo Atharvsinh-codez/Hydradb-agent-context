@@ -2,14 +2,14 @@ import assert from "node:assert/strict";
 import { spawn, execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { access, cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createServer as httpServer } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
-import { ContextHttpError } from "./quickstart.ts";
+import { ContextClient, ContextHttpError } from "./quickstart.ts";
 import { type Bundle, decodeExportVector, PreviewClient, type PreviewDocument } from "./preview.ts";
 
 const binary = process.env.GRAPH_CONTEXT_NODE;
@@ -71,9 +71,23 @@ async function freePorts() {
 
 const [http, bolt, admin] = await freePorts();
 const url = `http://127.0.0.1:${http}`;
+const loopback = { allowLoopbackHttp: true };
+const client = (bundle: Bundle) => new PreviewClient(url, bundle, loopback);
 const readMetrics = async () => (await fetch(`http://127.0.0.1:${admin}/metrics`)).text();
 const exec = promisify(execFile);
-const operator = (...args: string[]) => exec(process.execPath, ["examples/agent-context/operator.ts", manifest, guards, ...args]);
+const nodeEnv = {
+  PATH: process.env.PATH, HOME: process.env.HOME, RUST_MIN_STACK: "33554432", RUST_LOG: "warn",
+  CLOUD_PROVIDER: "local", LOCAL_PATH: store, GRAPH_NAMESPACE: "preview-fixture", GRAPH_ID: "default",
+  GRAPH_CELLS: "cell-0,cell-1", GRAPH_CELL_ID: "cell-0", GRAPH_DATA_PATH: "graph-data",
+  GRAPH_ALLOW_PLAINTEXT: "true", GRAPH_USAGE_REPORT_ENABLED: "false", GRAPH_AUTH_TOKEN_FILE: join(root, "graph-token"),
+  GRAPH_DATA_CACHE_BYTES: "67108864", GRAPH_DATA_CACHE_DIR: cache,
+  GRAPH_NODE_ID: "node-0", GRAPH_BOLT_NODE_ADDRESSES: `node-0=127.0.0.1:${bolt}`, GRAPH_BOLT_ADDR: `127.0.0.1:${bolt}`,
+  GRAPH_ADVERTISED_BOLT_ADDR: `127.0.0.1:${bolt}`, GRAPH_HTTP_ADDR: `127.0.0.1:${http}`, GRAPH_ADMIN_ADDR: `127.0.0.1:${admin}`,
+  GRAPH_AGENT_CONTEXT: "true", GRAPH_AGENT_CONTEXT_PRINCIPALS_FILE: manifest, GRAPH_AGENT_CONTEXT_PREVIEW_GUARD_DIR: guards,
+};
+const operator = (...args: string[]) => exec(process.execPath, ["examples/agent-context/operator.ts", manifest, guards, ...args], {
+  env: { ...nodeEnv, HYDRADB_GRAPH_NODE: binary },
+});
 const credential = async (name: string): Promise<Bundle> => JSON.parse(await readFile(join(root, `${name}.json`), "utf8"));
 const invite = (project: string, cell: string, dimension: number, subject: string, name: string) =>
   operator("invite", project, cell, "fixture-v1", String(dimension), subject, join(root, `${name}.json`), "publisher");
@@ -84,16 +98,7 @@ async function start() {
   await mkdir(cache, { recursive: true });
   const child = spawn(binary!, [], {
     stdio: ["ignore", "pipe", "pipe"],
-    env: {
-      PATH: process.env.PATH, HOME: process.env.HOME, RUST_MIN_STACK: "33554432", RUST_LOG: "warn",
-      CLOUD_PROVIDER: "local", LOCAL_PATH: store, GRAPH_NAMESPACE: "preview-fixture", GRAPH_ID: "default",
-      GRAPH_CELLS: "cell-0,cell-1", GRAPH_CELL_ID: "cell-0", GRAPH_DATA_PATH: "graph-data",
-      GRAPH_ALLOW_PLAINTEXT: "true", GRAPH_USAGE_REPORT_ENABLED: "false", GRAPH_AUTH_TOKEN_FILE: join(root, "graph-token"),
-      GRAPH_DATA_CACHE_BYTES: "67108864", GRAPH_DATA_CACHE_DIR: cache,
-      GRAPH_NODE_ID: "node-0", GRAPH_BOLT_NODE_ADDRESSES: `node-0=127.0.0.1:${bolt}`, GRAPH_BOLT_ADDR: `127.0.0.1:${bolt}`,
-      GRAPH_ADVERTISED_BOLT_ADDR: `127.0.0.1:${bolt}`, GRAPH_HTTP_ADDR: `127.0.0.1:${http}`, GRAPH_ADMIN_ADDR: `127.0.0.1:${admin}`,
-      GRAPH_AGENT_CONTEXT: "true", GRAPH_AGENT_CONTEXT_PRINCIPALS_FILE: manifest, GRAPH_AGENT_CONTEXT_PREVIEW_GUARD_DIR: guards,
-    },
+    env: nodeEnv,
   });
   log = "";
   const append = (data: Buffer) => { log = (log + String(data)).slice(-8000); };
@@ -170,7 +175,7 @@ async function correct() {
       const inputPath = join(root, `${name}-input.json`);
       await writeFile(inputPath, JSON.stringify(input));
       const { stdout } = await exec(process.execPath, ["examples/agent-context/preview.ts", join(root, `${name}.json`), inputPath], {
-        env: { ...process.env, HYDRADB_URL: url },
+        env: { ...process.env, HYDRADB_URL: url, HYDRADB_ALLOW_LOOPBACK_HTTP: "true" },
       });
       const result = JSON.parse(stdout);
       assert.equal(result.recalled.results[0].text, `fixture memory ${name}`);
@@ -179,11 +184,54 @@ async function correct() {
     }
     assert.equal(providerCalls, 0, "BYO must never call the adapter");
   });
-  let alpha = new PreviewClient(url, await credential("alpha"));
+  let alpha = client(await credential("alpha"));
   const original = alpha;
-  const beta = new PreviewClient(url, await credential("beta"));
+  const beta = client(await credential("beta"));
   await operator("grant", "alpha", "bob", join(root, "bob.json"));
-  const bob = new PreviewClient(url, await credential("bob"));
+  const bob = client(await credential("bob"));
+  await check("operator validates cell inventory before changing the live manifest and SDK requires explicit loopback", async () => {
+    const before = await readFile(manifest);
+    await assert.rejects(invite("outside", "outside-inventory", 3, "alice", "outside"), /Graph node rejected the proposed manifest/);
+    assert.deepEqual(await readFile(manifest), before);
+    await assert.rejects(access(join(root, "outside.json")), { code: "ENOENT" });
+    await assert.rejects(access(join(guards, "outside.json")), { code: "ENOENT" });
+    assert.equal((await alpha.reader.search("v1", vector3)).results[0].text, "fixture passage r1-alpha");
+    assert.equal((await beta.reader.search("v1", vector3)).results[0].text, "fixture passage r1-beta");
+    assert.throws(() => new ContextClient(url, "unusable-fixture", "fixture-v1"), /requires HTTPS/);
+    assert.throws(() => new ContextClient("http://example.invalid", "unusable-fixture", "fixture-v1", loopback), /requires HTTPS/);
+  });
+  await check("replacement inherits the source ACL unless project sharing is explicitly selected", async () => {
+    const policy = { ...document("first", null, vector3), product_version: "policy" };
+    await ingest(alpha, "policy-first", policy);
+    const exportSource = { kind: "knowledge", product_version: "policy", source_id: "guide" } as const;
+    assert.equal((await alpha.export(exportSource)).record?.text, "fixture passage first");
+    assert.equal((await bob.export(exportSource)).record, null);
+    const replaced = { ...document("replacement", "first", vector3), product_version: "policy" };
+    await ingest(alpha, "policy-replacement", replaced);
+    assert.deepEqual((await bob.reader.search("policy", vector3)).results, []);
+    assert.equal((await bob.export(exportSource)).record, null);
+    const shared = { ...document("shared", "replacement", vector3), product_version: "policy", sharing: "project" as const };
+    await fails(alpha.submit("policy-unambiguous", { ...shared, readers: ["alice"] }), 400, "ambiguous_source_policy");
+    await ingest(alpha, "policy-shared", shared);
+    assert.equal((await bob.export(exportSource)).record?.text, "fixture passage shared");
+  });
+  await check("a delete advances the source generation for all outstanding work, including across restart", async () => {
+    const version = "delete-generation";
+    await alpha.deleteSource(version, "guide");
+    const staged = { ...document("staged", null, vector3), product_version: version };
+    const pending = { ...document("pending", null, vector3), product_version: version };
+    await alpha.submit("generation-staged", staged);
+    await alpha.run("generation-staged");
+    await alpha.submit("generation-pending", pending);
+    await alpha.deleteSource(version, "guide");
+    await restart();
+    await fails(alpha.run("generation-pending"), 409, "job_obsolete");
+    await fails(publish(alpha, staged), 409, "job_obsolete");
+    assert.deepEqual((await alpha.reader.search(version, vector3)).results, []);
+    const current = { ...document("current", null, vector3), product_version: version };
+    await ingest(alpha, "generation-current", current);
+    assert.equal((await alpha.reader.search(version, vector3)).results[0].text, "fixture passage current");
+  });
   await check("read/write and publisher privilege separation; job metadata scoped to its owner", async () => {
     await fails(alpha.reader.put("bypass", fact("bad")), 403, "credential_access_forbidden");
     await fails(alpha.writer.recall(vector3), 403, "credential_access_forbidden");
@@ -265,7 +313,7 @@ async function correct() {
     await cp(store, join(root, "old-data"), { recursive: true });
     await start();
     await operator("rotate", "alpha", "alice", join(root, "rotated.json"));
-    alpha = new PreviewClient(url, await credential("rotated"));
+    alpha = client(await credential("rotated"));
     await fails(original.reader.recall(vector3), 401, "invalid_credentials");
     await fails(original.writer.put("restore", fact("bad")), 401, "invalid_credentials");
     assert((await alpha.list()).results.some(row => row.key === "restore"));
@@ -276,6 +324,10 @@ async function correct() {
     await fails(publish(alpha, { ...queued, expected_active: null }), 409, "job_obsolete");
     await operator("revoke", "alpha", "bob");
     await fails(bob.reader.search("v1", vector3), 401, "invalid_credentials");
+    await assert.rejects(operator("grant", "alpha", "bob", join(root, "reused.json")));
+    await assert.rejects(access(join(root, "reused.json")), { code: "ENOENT" });
+    await operator("grant", "alpha", "new-bob", join(root, "new-bob.json"));
+    assert.deepEqual((await client(await credential("new-bob")).list()).results, []);
     await stop!();
     await rename(store, join(root, "current-data"));
     await rename(join(root, "old-data"), store);
@@ -354,10 +406,10 @@ async function operational() {
   await operator("grant", "alpha", "bob", join(root, "bob.json"));
   await start();
   const originalBundle = await credential("alpha");
-  let alpha = new PreviewClient(url, originalBundle);
+  let alpha = client(originalBundle);
   const original = alpha;
-  const beta = new PreviewClient(url, await credential("beta"));
-  const bob = new PreviewClient(url, await credential("bob"));
+  const beta = client(await credential("beta"));
+  const bob = client(await credential("bob"));
 
   const sensitive = "fixture-check-export-payload-is-not-a-metric";
   const graphToken = await readFile(join(root, "graph-token"), "utf8");
@@ -398,6 +450,7 @@ async function operational() {
   await check("knowledge export is limited to visible active revisions; continuation never mixes revisions", async () => {
     const first = {
       ...document("export-v1", null, vector3),
+      sharing: "project" as const,
       chunks: [{ excerpt: "fixture public one", embedding: vector3 }, { excerpt: "fixture public two", embedding: [0, 1, 0] }],
     };
     await ingest(alpha, "export-v1", first);
@@ -469,10 +522,11 @@ async function operational() {
     await cp(store, join(root, "old-data"), { recursive: true });
     await start();
     await operator("rotate", "alpha", "alice", join(root, "rotated.json"));
-    alpha = new PreviewClient(url, await credential("rotated"));
+    alpha = client(await credential("rotated"));
     await operator("revoke", "alpha", "bob");
     assert.deepEqual(await alpha.forgetAll(), { deleted: 1 });
     await alpha.deleteSource("v1", "guide");
+    await alpha.writer.put("retained", fact("fixture retained data"));
     await stop!();
     await rename(store, join(root, "current-data"));
     await rename(join(root, "old-data"), store);
@@ -497,7 +551,8 @@ async function operational() {
     await rm(cache, { recursive: true });
     const recoveryStart = performance.now();
     await start();
-    assert.equal((await alpha.export({ kind: "memory" })).record, null);
+    assert.equal((await alpha.export({ kind: "memory" })).record?.text, "fixture retained data");
+    assert.deepEqual((await alpha.list()).results.map(row => row.key), ["retained"]);
     assert.equal((await alpha.export({ kind: "knowledge", product_version: "v1", source_id: "guide" })).record, null);
     await fails(original.export({ kind: "memory" }), 401, "invalid_credentials");
     console.log(JSON.stringify({ drill: "restore", stale_rejection_ms: +staleMs.toFixed(2),
@@ -514,7 +569,7 @@ async function operational() {
 async function setupCapacity() {
   await invite("alpha", "cell-0", 1536, "alice", "alpha");
   await start();
-  const alpha = new PreviewClient(url, await credential("alpha"));
+  const alpha = client(await credential("alpha"));
   const embedding = (seed: number) => {
     let state = seed;
     return Array.from({ length: 1536 }, () => {

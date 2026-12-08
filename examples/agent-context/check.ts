@@ -55,10 +55,11 @@ async function availablePorts() {
 const [http, bolt, admin] = await availablePorts();
 const url = `http://127.0.0.1:${http}`;
 const recallPath = "/v1/memories:recall";
-const caller = new ContextClient(url, alice, "test-model");
-const peer = new ContextClient(url, bob, "test-model");
-const separate = new ContextClient(url, other, "test-model");
-const writer = new ContextClient(url, publisher, "test-model");
+const loopback = { allowLoopbackHttp: true };
+const caller = new ContextClient(url, alice, "test-model", loopback);
+const peer = new ContextClient(url, bob, "test-model", loopback);
+const separate = new ContextClient(url, other, "test-model", loopback);
+const writer = new ContextClient(url, publisher, "test-model", loopback);
 let stop: (() => Promise<void>) | undefined;
 let log = "";
 
@@ -183,7 +184,7 @@ async function tests() {
     await fails(caller.publish(revision("r1", null)), 403, "knowledge_publish_forbidden");
   });
   await check("quickstart memory put, fresh session, correction, delete and source", async () => {
-    const output = await memoryWorkflow(url, alice, input);
+    const output = await memoryWorkflow(url, alice, input, loopback);
     assert.deepEqual(output.recalled.results, [{
       kind: "memory", key: "city", text: "Lives in Quito", source: "user-approved", expires_at_ms: null, score: 1,
     }]);
@@ -224,7 +225,7 @@ async function tests() {
     await fails(caller.put("expired-at-write", { ...fact("Past"), expires_at_ms: Date.now() - 1000 }), 400, "expiry_in_past");
   });
   await check("quickstart knowledge ingest, publish, shared evidence and citation", async () => {
-    const output = await knowledgeWorkflow(url, publisher, bob, input);
+    const output = await knowledgeWorkflow(url, publisher, bob, input, loopback);
     assert.deepEqual(output.results[0], {
       kind: "knowledge", source_id: "guide", product_version: "v1", revision: "r1",
       source_uri: "https://example.org/guide", chunk: 0, text: "First revision", score: 1,
@@ -278,7 +279,7 @@ async function tests() {
     await fails(caller.recall([0, 0, 0]), 400, "invalid_embedding");
     await fails(caller.recall(vec, 33), 422, "top_k_limit");
     await fails(caller.put("large", fact("x".repeat(4097))), 422, "text_bytes_limit");
-    await fails(new ContextClient(url, alice, "other-model").recall(vec), 400, "embedding_model_mismatch");
+    await fails(new ContextClient(url, alice, "other-model", loopback).recall(vec), 400, "embedding_model_mismatch");
     await fails(writer.ingest({ ...input.document, chunks: [] }), 422, "chunk_count_limit");
     assert.equal((await raw(recallPath, alice, { ...query, extra: "x".repeat(1024 * 1024) })).status, 413);
     for (const number of ["1e999", "-1e999", "NaN", "null"]) {
@@ -341,7 +342,7 @@ async function tests() {
     config.projects[0].model = "changed-model";
     await writeFile(path, JSON.stringify(config));
     await start("true");
-    const changed = new ContextClient(url, alice, "changed-model");
+    const changed = new ContextClient(url, alice, "changed-model", loopback);
     await fails(changed.recall(vec), 409, "collection_configuration_mismatch");
     await fails(changed.put("new", fact("Misconfigured")), 409, "collection_configuration_mismatch");
   });

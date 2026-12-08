@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import { ContextClient } from "./quickstart.ts";
+import { ContextClient, type TransportOptions } from "./quickstart.ts";
 
 export type Bundle = { project: string; subject: string; model: string; dimension: number; read: string; write: string };
 export type PreviewDocument = {
@@ -10,6 +10,7 @@ export type PreviewDocument = {
   expected_active: string | null;
   source_uri: string;
   readers?: string[];
+  sharing?: "project";
   chunks: { excerpt: string; embedding?: number[] }[];
 };
 type Job = { id: string; source_id: string; product_version: string; revision: string; phase: "pending" | "running" | "retryable" | "staged"; attempts: number };
@@ -37,9 +38,9 @@ export class PreviewClient {
   writer: ContextClient;
   private model: string;
 
-  constructor(url: string, bundle: Bundle) {
-    this.reader = new ContextClient(url, bundle.read, bundle.model);
-    this.writer = new ContextClient(url, bundle.write, bundle.model);
+  constructor(url: string, bundle: Bundle, transport?: TransportOptions) {
+    this.reader = new ContextClient(url, bundle.read, bundle.model, transport);
+    this.writer = new ContextClient(url, bundle.write, bundle.model, transport);
     this.model = bundle.model;
   }
 
@@ -78,7 +79,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const [bundlePath, inputPath] = process.argv.slice(2);
   const url = process.env.HYDRADB_URL;
   if (!bundlePath || !inputPath || !url) throw new Error("Set HYDRADB_URL and pass PRIVATE_BUNDLE INPUT_JSON");
-  const client = new PreviewClient(url, JSON.parse(await readFile(bundlePath, "utf8")));
+  const client = new PreviewClient(url, JSON.parse(await readFile(bundlePath, "utf8")), {
+    allowLoopbackHttp: process.env.HYDRADB_ALLOW_LOOPBACK_HTTP === "true",
+  });
   const input: {
     memory: { key: string; text: string; source: string; embedding: number[] };
     job_id: string; document: PreviewDocument; query_embedding: number[];

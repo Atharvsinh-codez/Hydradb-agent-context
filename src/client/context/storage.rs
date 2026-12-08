@@ -73,6 +73,10 @@ pub(super) struct Active {
     chunks: usize,
     #[serde(default)]
     deleted: bool,
+    #[serde(default)]
+    generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    acl: Option<SourceAcl>,
 }
 
 impl Active {
@@ -81,13 +85,36 @@ impl Active {
     }
 
     pub(super) fn stamp(&self) -> String {
-        format!("{}:{}", if self.deleted { "deleted" } else { "active" }, self.revision)
+        format!(
+            "{}:{}:{}",
+            self.generation,
+            if self.deleted { "deleted" } else { "active" },
+            self.revision
+        )
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum SourceAcl {
+    Project,
+    Restricted(Vec<String>),
+}
+
+impl SourceAcl {
+    pub(super) fn readers(&self) -> Option<&[String]> {
+        match self {
+            Self::Project => None,
+            Self::Restricted(readers) => Some(readers),
+        }
     }
 }
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct Stage {
     pub(super) stamp: Option<String>,
+    #[serde(default)]
+    pub(super) acl: Option<SourceAcl>,
     pub(super) records: Vec<Record>,
 }
 
@@ -181,6 +208,34 @@ pub(super) async fn active(txn: &DbTransaction, base: &str, source: &str) -> Res
         .as_deref()
         .map(decode)
         .transpose()
+}
+
+fn next_generation(head: Option<&Active>) -> Result<u64> {
+    head.map_or(0, |head| head.generation).checked_add(1).ok_or(CORRUPT)
+}
+
+pub(super) async fn source_acl(txn: &DbTransaction, base: &str, source: &str, head: Option<&Active>) -> Result<Option<SourceAcl>> {
+    let Some(head) = head else { return Ok(None) };
+    if let Some(acl) = &head.acl {
+        return Ok(Some(acl.clone()));
+    }
+    if head.deleted {
+        return Ok((!head.revision.is_empty()).then(|| SourceAcl::Restricted(Vec::new())));
+    }
+    let key = format!("{base}active/{source}/0000");
+    let bytes = read_txn_remote(txn, &key).await?.ok_or(CORRUPT)?;
+    let record: Record = decode(&bytes)?;
+    match &record.evidence {
+        Evidence::Knowledge {
+            source_id,
+            revision,
+            chunk: 0,
+            ..
+        } if source_id == source && revision == &head.revision => {
+            Ok(Some(record.readers.map_or(SourceAcl::Project, SourceAcl::Restricted)))
+        }
+        _ => Err(CORRUPT),
+    }
 }
 
 fn active_count_key(base: &str) -> String {
@@ -386,14 +441,18 @@ impl Context {
         let bytes = read_txn_remote(&txn, &staged_key)
             .await?
             .ok_or(Error(StatusCode::NOT_FOUND, "revision_not_staged"))?;
-        let records = if self.preview.is_some() {
+        let (records, acl, generation) = if self.preview.is_some() {
             let stage: Stage = decode(&bytes)?;
             if stage.stamp != head.as_ref().map(Active::stamp) {
                 return Err(Error::conflict("job_obsolete"));
             }
-            stage.records
+            let policy = stage.acl.ok_or(Error::conflict("revision_policy_required"))?;
+            if stage.records.iter().any(|record| record.readers.as_deref() != policy.readers()) {
+                return Err(CORRUPT);
+            }
+            (stage.records, Some(policy), next_generation(head.as_ref())?)
         } else {
-            decode(&bytes)?
+            (decode(&bytes)?, None, 0)
         };
         let chunks = records.len();
         if !(1..=MAX_CHUNKS).contains(&chunks) {
@@ -436,6 +495,8 @@ impl Context {
                 revision: revision.clone(),
                 chunks,
                 deleted: false,
+                generation,
+                acl,
             })?,
         )?;
         txn.put(published_key.as_bytes(), b"1")?;
@@ -539,10 +600,9 @@ impl Context {
         let base = format!("{}knowledge/{version}/", project.prefix);
         self.write(project, preview::Change::Knowledge, |txn| async move {
             let head = active(&txn, &base, source).await?;
-            if head.as_ref().is_some_and(|a| a.deleted) {
-                return Ok((txn, (), false));
-            }
-            if let Some(head) = &head {
+            let generation = next_generation(head.as_ref())?;
+            let acl = source_acl(&txn, &base, source, head.as_ref()).await?;
+            if let Some(head) = head.as_ref().filter(|head| !head.deleted) {
                 if !(1..=MAX_CHUNKS).contains(&head.chunks) {
                     return Err(CORRUPT);
                 }
@@ -557,6 +617,8 @@ impl Context {
                 revision: head.map_or_else(String::new, |head| head.revision),
                 chunks: 0,
                 deleted: true,
+                generation,
+                acl,
             };
             txn.put(format!("{base}head/{source}").as_bytes(), encode(&tombstone)?)?;
             Ok((txn, (), true))

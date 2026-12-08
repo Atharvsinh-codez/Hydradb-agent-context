@@ -49,7 +49,10 @@ from `quickstart.ts`. After verifying a subject and getting app approval for a
 memory write, call `put`, `recall` from a new client session using the same
 verified credential, `put` to correct, and `forget` to delete. Separately, the
 publisher stages a document and promotes it; a normal project subject searches
-for evidence. No automatic transcript capture or agent runtime is involved.
+for evidence. The client requires HTTPS and rejects redirects. For an isolated
+literal-loopback fixture, pass `{ allowLoopbackHttp: true }` explicitly (or set
+`HYDRADB_ALLOW_LOOPBACK_HTTP=true` for the CLI). No automatic transcript capture
+or agent runtime is involved.
 
 To run the example as a CLI, set `HYDRADB_URL`, `HYDRADB_SUBJECT_TOKEN`, and
 `HYDRADB_PUBLISHER_TOKEN` in the server-side environment, then run:

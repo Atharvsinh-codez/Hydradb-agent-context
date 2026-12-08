@@ -30,7 +30,9 @@ pub use client::bolt::{
     ObjectStoreBoltRoutingTableProvider,
 };
 #[cfg(feature = "http-api")]
-pub use client::context::{agent_context_preview_routes, agent_context_routes, append_agent_context_metrics};
+pub use client::context::{
+    agent_context_preview_routes, agent_context_routes, append_agent_context_metrics, validate_agent_context_preview_manifest,
+};
 #[cfg(feature = "http-api")]
 pub use client::http::{ClientHttpServer, HttpQueryServerConfig, HttpQueryServerHandle};
 #[cfg(feature = "client-api")]

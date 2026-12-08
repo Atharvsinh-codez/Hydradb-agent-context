@@ -99,9 +99,7 @@ impl Preview {
         guard_lock
             .try_lock()
             .map_err(|_| invalid("preview guard directory is already in use"))?;
-        let file = bounded_file(&principals_file).map_err(|_| invalid("preview principal file is unavailable"))?;
-        let (_, config) = parse_config(&directory, graph_hash, &file, true)?;
-        let adapter = config.map(Adapter::new).transpose()?;
+        let adapter = validate_manifest(&directory, graph_hash, &principals_file)?;
         Ok(Self {
             directory,
             graph_hash,
@@ -244,6 +242,16 @@ impl Preview {
         }
         Ok(())
     }
+}
+
+pub(super) fn validate_manifest(
+    directory: &ObjectStoreNodeDirectory,
+    graph_hash: [u8; 32],
+    path: &FsPath,
+) -> crate::Result<Option<Adapter>> {
+    let file = bounded_file(path).map_err(|_| invalid("preview principal file is unavailable"))?;
+    let (_, config) = parse_config(directory, graph_hash, &file, true)?;
+    config.map(Adapter::new).transpose()
 }
 
 fn marker_key(project: &Project) -> String {

@@ -49,10 +49,13 @@ legal deletion. Do not tell customers data is physically destroyed on `204`.
    ```
 
    A paused project's context routes return `503 context_project_paused`;
-   invalid credentials still return `401`. Pause does not undo writes
-   already admitted. Some may finish, and successful in-flight responses
-   recheck the pause and credential state. Drain app traffic and verify
-   state before resuming. Pause all projects if the problem appears shared.
+   invalid credentials still return `401`. Pause and credential revocation
+   stop new admission and fence successful in-flight responses, but do not
+   form a hard cutoff for already admitted mutations or provider calls.
+   Work authorized before the policy update can still take effect even
+   if its response is withheld. For a side-effect-free maintenance window,
+   isolate ingress first and drain admitted work before relying on a policy
+   change. Pause all projects if the problem appears shared.
    Do not point an older preview binary at the current receipt files or
    roll the ledger backward to make a binary rollback appear healthy.
 
@@ -110,9 +113,12 @@ successful requests.
    recover graph data/WAL through the confirmed write, not around the
    guard. A committed but unconfirmed intent can be reconciled on the next
    checked write; an operator must not edit the receipt to force a match.
-3. Verify with scoped test keys that forgotten/exported memory and deleted
-   sources are not returned, old credentials are rejected, and unaffected
-   graph traffic still works; only then resume the canary.
+3. Keep customer ingress isolated independently of the project pause. On the
+   isolated restored node only, allow the scoped probes on the restored
+   project; a `503 context_project_paused` is not a restore check. Require a
+   successful read of known retained data, no returned forgotten memory or
+   deleted sources, rejection of old credentials, and unaffected graph
+   traffic. Resume customer ingress only after those checks pass.
 
 Local drills use a real older and current store copy plus the unchanged
 current receipt and credential files. A rejected old store measures safe

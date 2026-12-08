@@ -14,6 +14,10 @@ context namespace: importing Phase 1 context data is not supported.
 On the server, use a dedicated private operator directory. The operator
 console creates the allowlist and freshness state. The bundle contains two
 credentials and must stay on the app server, not in a browser or repository.
+Run the operator with the same runtime configuration as the target node,
+including its configured cells, and set `HYDRADB_GRAPH_NODE` to that build
+of `graph-node`. The operator uses its local manifest checker before
+replacing the live file or writing a credential bundle.
 
 ```bash
 node examples/agent-context/operator.ts "$MANIFEST" "$GUARDS" init
@@ -27,11 +31,17 @@ or restore target**. Only one process may use it. The credentials file must
 also survive graph restores independently. A trusted operator can add a
 subject with `grant PROJECT SUBJECT BUNDLE [publisher]`, replace the subject's
 two keys with `rotate PROJECT SUBJECT NEW_BUNDLE` (preserving the publisher
-role), or `revoke PROJECT SUBJECT`. Every request uses the current manifest
-and successful responses recheck it. Changes do not require restarting the
-node. If an operation returns an error after writing a bundle, do not
-distribute the bundle until the operator verifies that the invite or rotate
-succeeded. Never initialize an existing project with a new guard file.
+role), or `revoke PROJECT SUBJECT`. A revoked subject ID stays reserved in
+that project; it cannot be granted to a different identity. Rotate to replace
+keys for the same active subject. Do not roll back or remove retired IDs
+from the manifest. Before upgrading an old manifest, the operator must
+populate `subject_ids` from the complete active and retired identity
+inventory; do not guess it from the remaining keys. Every request uses
+the current manifest and successful responses recheck it. Changes do not
+require restarting the node. If an operation returns an error after writing
+a bundle, do not distribute it until the operator verifies that the invite
+or rotate succeeded. Never initialize an existing project with a new guard
+file.
 
 When the app has authenticated the user, select their server-side credential
 bundle. `read` grants search/list/recall and own job status. `write` grants
@@ -46,10 +56,14 @@ Run the preview SDK example with Node 24 after setting `HYDRADB_URL`:
 node examples/agent-context/preview.ts "$BUNDLE" input.json
 ```
 
+The SDK requires HTTPS and does not follow redirects. For literal loopback
+HTTP in an isolated fixture only, explicitly set `HYDRADB_ALLOW_LOOPBACK_HTTP=true`
+for the CLI or pass `{ allowLoopbackHttp: true }` to the client constructor.
+
 Supply `memory` (`key`, `text`, `source`, `embedding`), `job_id`, `document`
 (`source_id`, `product_version`, `revision`, `expected_active`, `source_uri`,
-optional `readers`, and `chunks` containing `excerpt` and optional
-`embedding`), and `query_embedding`. `expected_active` is `null` the first
+optional `readers` or `sharing: "project"`, and `chunks` containing `excerpt`
+and optional `embedding`), and `query_embedding`. `expected_active` is `null` the first
 time. The example changes/deletes only its specified memory key and stages
 and publishes that document revision. Use application-approved facts, and
 never capture a transcript automatically.
@@ -63,19 +77,24 @@ never capture a transcript automatically.
 | `GET /v1/knowledge/jobs/{id}` | With the submitting subject's read key, get status and attempt count without seeing raw excerpts or vectors. |
 | `POST /v1/knowledge/jobs/{id}/run` | Claim and process a job, then persist `staged` or a retryable outcome. The app drives this endpoint; no worker or background scheduler is required. An abandoned claim can be retried after 15 seconds. |
 | `POST /v1/knowledge/publish` | Use the existing compare-and-publish API; the job's recorded revision fence must also still match. |
-| `DELETE /v1/knowledge/sources/{product_version}/{source_id}` | Remove active chunks and leave a revision tombstone. Older jobs cannot resurrect them. |
+| `DELETE /v1/knowledge/sources/{product_version}/{source_id}` | Remove active chunks and advance the persisted source generation, even if there are no active chunks. All earlier pending or staged work is fenced. |
 
 Memory uses the Phase 1 put/correction, recall, and forget routes, with owner
 listing and a cap of 128 stored slots per subject. A new fact reclaims an
 expired slot if the owner is at the cap; list and recall never return expired
-facts. The source's published
-revision can be shared by omitting `readers`, or restricted to explicitly
-listed project subjects (an empty list grants no read access). Change access
-through a fresh revision or delete the source to revoke all access. Job
-status and staged source text are not search data. An obsolete job or a
+facts. A new source is private to its submitting subject unless the
+publisher specifies a reader list or explicitly selects `sharing: "project"`.
+An omitted policy on a replacement inherits the source's policy, including
+across deletes. The publisher can change readers explicitly on a fresh
+revision; an empty reader list grants no access. An acknowledged delete
+is a renewed cancellation, so coordinate retries before accepting replacement
+jobs. Job status and staged source text are not search data. An obsolete job or a
 failed staging/publish leaves the active version intact; do not retry a stale
 revision fence with a different expected value. Create a new job and
-revision for intentional replacement after deletion.
+revision for intentional replacement after deletion. Pre-generation jobs
+and stages cannot be published after upgrading; submit fresh jobs and
+revisions. Review access policies already stored by an older build before
+any external activation.
 
 Deletion controls what this API can return; it is not immediate physical
 erasure. Retained jobs, staged revisions and SlateDB's backups/compaction

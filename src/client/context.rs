@@ -42,6 +42,7 @@ struct ProjectConfig {
     principals: Vec<PrincipalConfig>,
     #[serde(default)]
     paused: bool,
+    subject_ids: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -81,6 +82,7 @@ struct Project {
     prefix: String,
     collection: Collection,
     paused: bool,
+    subject_ids: HashSet<String>,
 }
 
 struct Principal {
@@ -137,6 +139,14 @@ pub fn agent_context_preview_routes(
     Ok(routes(node, Vec::new(), Some(preview)))
 }
 
+pub fn validate_agent_context_preview_manifest(
+    directory: &ObjectStoreNodeDirectory,
+    graph_token: &str,
+    path: &std::path::Path,
+) -> crate::Result<()> {
+    preview::validate_manifest(directory, Sha256::digest(graph_token.as_bytes()).into(), path).map(|_| ())
+}
+
 fn parse_config(
     directory: &ObjectStoreNodeDirectory,
     graph_hash: [u8; 32],
@@ -155,6 +165,19 @@ fn parse_config(
     let mut cells = HashSet::new();
     let mut principals = Vec::new();
     for config in config.projects {
+        let subject_ids = match (preview, config.subject_ids) {
+            (false, None) => HashSet::new(),
+            (true, Some(ids)) if !ids.is_empty() && ids.len() <= 1024 => {
+                let mut reserved = HashSet::with_capacity(ids.len());
+                for id in ids {
+                    if !identifier(&id) || !reserved.insert(id) {
+                        return Err(invalid("invalid or duplicate reserved subject"));
+                    }
+                }
+                reserved
+            }
+            _ => return Err(invalid("invalid subject identity inventory")),
+        };
         if !identifier(&config.project)
             || !projects.insert(config.project.clone())
             || !cells.insert(config.cell.clone())
@@ -183,12 +206,16 @@ fn parse_config(
                 dimension: config.dimension,
             },
             paused: config.paused,
+            subject_ids,
         });
         for entry in config.principals {
             let hash = parse_hash(&entry.token_sha256).ok_or_else(|| invalid("invalid token digest"))?;
             if !identifier(&entry.subject)
                 || !hashes.insert(hash)
-                || (preview && (entry.access.is_none() || entry.publish_knowledge && entry.access != Some(Access::Write)))
+                || (preview
+                    && (!project.subject_ids.contains(&entry.subject)
+                        || entry.access.is_none()
+                        || entry.publish_knowledge && entry.access != Some(Access::Write)))
                 || (!preview && entry.access.is_some())
             {
                 return Err(invalid("invalid subject or duplicate credential"));
