@@ -1,0 +1,175 @@
+name: Agent context capacity evidence
+
+on:
+  pull_request:
+    branches: [review/agent-context-phases-1-3]
+    paths: ['.github/workflows/agent-context-capacity.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-context-capacity-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  evidence:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      RUST_MIN_STACK: "33554432"
+      GRAPH_USAGE_REPORT_ENABLED: "false"
+      EVIDENCE: ${{ github.workspace }}/context-evidence
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+
+      - name: Install native dependencies
+        run: |
+          mkdir -p "$EVIDENCE"
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang libclang-dev cmake libcypher-parser-dev libgraphblas-dev pkg-config just python3-venv
+          bash scripts/install_lagraph.sh "$RUNNER_TEMP/lagraph"
+          echo "LAGRAPH_LIB_DIR=$RUNNER_TEMP/lagraph/lib" >> "$GITHUB_ENV"
+          python3 -m venv "$RUNNER_TEMP/bolt-venv"
+          "$RUNNER_TEMP/bolt-venv/bin/python" -m pip install 'neo4j==6.4.1'
+
+      - name: Record runner and source
+        run: |
+          {
+            git log -2 --format='%H %s'
+            uname -srm
+            cat /etc/os-release
+            nproc
+            lscpu
+            free -h
+            df -h .
+            rustc -Vv
+            cargo -V
+            node -v
+            just --version
+            dpkg-query -W libcypher-parser-dev libgraphblas-dev
+            printf 'Runner image: %s %s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+          } | tee "$EVIDENCE/runner.txt"
+
+      - name: Build and verify both context workloads and graph compatibility
+        run: |
+          pkg-config --exists cypher-parser
+          ldconfig -p | grep -i libgraphblas
+          test -f "$LAGRAPH_LIB_DIR/liblagraph.a"
+          just test-agent-context 2>&1 | tee "$EVIDENCE/phase1.log"
+          just test-agent-context-preview 2>&1 | tee "$EVIDENCE/preview.log"
+          just test-agent-context-ops 2>&1 | tee "$EVIDENCE/ops.log"
+          PYTHON="$RUNNER_TEMP/bolt-venv/bin/python" bash scripts/runtime_smoke.sh 2>&1 | tee "$EVIDENCE/graph.log"
+
+      - name: Measure seeded preview and mixed workloads
+        run: |
+          cargo build --release --locked --features server-runtime --bin graph-node 2>&1 | tee "$EVIDENCE/release-build.log"
+          export GRAPH_CONTEXT_NODE="$PWD/target/release/graph-node"
+          for round in 1 2 3; do
+            for mode in benchmark mixed; do
+              set +e
+              node examples/agent-context/check-preview.ts "$mode" 2>&1 | tee "$EVIDENCE/$mode-$round.log"
+              codes=("${PIPESTATUS[@]}")
+              set -e
+              status=${codes[0]}
+              if [[ ${codes[1]} != 0 ]]; then status=${codes[1]}; fi
+              printf '%s %s %s\n' "$mode" "$round" "$status" | tee -a "$EVIDENCE/exit-status.txt"
+            done
+          done
+
+      - name: Summarize outcomes and enforce local-fixture gates
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p "$EVIDENCE"
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          from pathlib import Path
+          import json, os, sys
+
+          root = Path(os.environ["EVIDENCE"])
+          status_file = root / "exit-status.txt"
+          status = {}
+          if status_file.exists():
+              for line in status_file.read_text().splitlines():
+                  mode, round_, code = line.split()
+                  status[(mode, int(round_))] = int(code)
+          checks = {
+              "phase1": "agent-context-smoke-ok (15 checks)",
+              "preview": "agent-context-preview-ok (12 checks)",
+              "ops": "agent-context-ops-ok (5 checks)",
+              "graph": "runtime-smoke-ok",
+          }
+          print("## Shared-runner capacity evidence (synthetic, loopback; not an SLO)")
+          passed = True
+          for name, expected in checks.items():
+              log = root / f"{name}.log"
+              ok = log.exists() and expected in log.read_text()
+              print(f"- {name}: {'passed' if ok else 'failed or not run'}")
+              passed &= ok
+          print("\n| Mode | Round | Workload | Clients | Success / expected | Freshness refused | p50/p95/p99 ms | Reads/s |")
+          print("| --- | ---: | --- | ---: | --- | ---: | --- | ---: |")
+          errors = []
+          for round_ in range(1, 4):
+              for mode in ("benchmark", "mixed"):
+                  log = root / f"{mode}-{round_}.log"
+                  condition = (mode, round_)
+                  text = log.read_text() if log.exists() else ""
+                  entries = [json.loads(line) for line in text.splitlines() if line.startswith('{"workload":')]
+                  counts = {"knowledge": 512, "memory": 128}
+                  expected = {(workload, clients) for workload in counts for clients in ((1, 4, 8) if mode == "benchmark" else (6,))}
+                  seen = set()
+                  ok = status.get(condition) == 0 and len(entries) == len(expected)
+                  wall = max((row.get("wall_ms", 0) for row in entries), default=0)
+                  for row in entries:
+                      workload = row["workload"]
+                      clients = row.get("concurrency", row.get("concurrent_clients"))
+                      seen.add((workload, clients))
+                      total = 32 if mode == "benchmark" else 64
+                      refused = row.get("freshness_rejected", 0)
+                      if mode == "benchmark":
+                          ok &= row["count"] == counts[workload] and row["dimension"] == 1536
+                          rate = row["rps"]
+                      else:
+                          ok &= (row["reads"], row["dimensions"], row["memory_deletes"], row["memory_puts"], row["replacements"]) == (64, 1536, 12, 11, 6)
+                          rate = 1000 * row["success"] / wall
+                      ok &= row["success"] == total and refused == 0 and row["p95_ms"] < 500
+                      latency = "/".join(f'{row[name]:.2f}' for name in ("p50_ms", "p95_ms", "p99_ms"))
+                      print(f'| {mode} | {round_} | {workload} | {clients} | {row["success"]}/{total} | {refused} | {latency} | {rate:.2f} |')
+                  if not ok or seen != expected:
+                      failed = sum("HydraDB context HTTP" in line and "ContextHttpError:" in line for line in text.splitlines())
+                      timeout = sum(any(code in line for code in ("HTTP 504", "TimeoutError", "context_timeout")) for line in text.splitlines())
+                      errors.append(f"{mode} {round_}: exit={status.get(condition, 'not run')}, complete rows={len(entries)}/{len(expected)}, observed HTTP/timeout diagnostics={failed}/{timeout}")
+          print()
+          if errors:
+              print("Failed or incomplete runs (diagnostics are not full request counts):")
+              for error in errors:
+                  print(f"- {error}")
+          else:
+              print("All 576 preview reads and 384 mixed reads succeeded; zero client-visible freshness refusals, failures or timeouts.")
+          print("Mixed throughput uses a shared denominator that includes writes and final verification; it is not retrieval-only throughput.")
+          sys.exit(not (passed and not errors))
+          PY
+
+      - name: Preserve runner and fixture receipts
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: agent-context-capacity
+          path: ${{ env.EVIDENCE }}
+          retention-days: 7
+          if-no-files-found: warn
