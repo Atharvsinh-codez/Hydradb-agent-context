@@ -1641,6 +1641,7 @@ async fn metrics(State(state): State<AdminState>) -> Response {
     // as insertions.
     append_global_counters(&mut output, CounterSource::Client, query.counter_fields());
     append_global_class_counters(&mut output, CounterSource::Client, query.class_counter_fields());
+    hydradb::append_agent_context_metrics(&mut output);
     // Carries the engine label for the same reason the execution histograms
     // do, and takes it from the same place: the field. The
     // per-engine failure comparison is the point of the family, and a node
