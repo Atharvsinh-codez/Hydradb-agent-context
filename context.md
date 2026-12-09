@@ -53,6 +53,11 @@ route do not use the context implementation.
 
 ## Usage
 
+- [First ten minutes](examples/agent-context/FIRST-TEN-MINUTES.md): build the
+  local preview node with `just build-agent-context-node` if needed, then copy
+  the walkthrough from the repository root. It starts a fresh loopback-only
+  fixture, issues scoped bundles with the operator, and uses the TypeScript
+  SDK with supplied vectors. It does not require an embedding provider.
 - [Phase 1 setup and HTTP contract](examples/agent-context/README.md), with
   the server-side [`quickstart.ts`](examples/agent-context/quickstart.ts).
 - [Private preview operator and SDK instructions](examples/agent-context/PREVIEW.md),
@@ -69,6 +74,16 @@ route do not use the context implementation.
   the existing internal `/metrics` listener.
 
 ## Verification
+
+JAD-13: on a fresh Ubuntu 24.04 workspace with Rust 1.99 and Node 24,
+the cold dev node build took 166.87 s (excluding native setup). The
+copied walkthrough passed twice on fresh stores: ready-node work
+took 0.669 s and 0.499 s, and the non-build walkthroughs including startup and
+cleanup took 1.06 s and 0.78 s. The second run had only a loopback network
+interface. It verified credential scopes, private cross-session recall,
+forgetting, and the current knowledge revision and citation. These are agent
+rehearsals, not external human onboarding or latency measurements; external
+developer validation is still open. No Phase 4 checks were rerun.
 
 Local Ubuntu 24.04, four AMD EPYC vCPUs, 15 GiB RAM, Rust 1.99, Node 24.
 Install the [native prerequisites](examples/agent-context/README.md#verify-locally)

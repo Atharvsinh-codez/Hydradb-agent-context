@@ -267,7 +267,7 @@ query-language/     openCypher and GQL grammar, harness, and the TCK suite
 |---|---|
 | [Architecture](architecture.md) | Design, snapshots, writer ownership, query execution, indexing |
 | [Using HydraDB](USING-HYDRADB.md) | Connecting, the OpenCypher dialect, path queries, query engines, consistency, operating |
-| [Agent context (staging)](examples/agent-context/README.md) | Scoped private memory and versioned knowledge over the HTTP API |
+| [Agent context quickstart](examples/agent-context/FIRST-TEN-MINUTES.md) | Local private memory and versioned knowledge with the TypeScript SDK; see also the [staging HTTP contract](examples/agent-context/README.md) |
 | [OpenCypher subset](cypher-compat.md) | What the engine accepts and rejects at parse time |
 | [Helm chart guide](charts/hydradb/README.md) | Kubernetes configuration, TLS, auth, upgrades |
 

@@ -10,8 +10,14 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+permissions:
+  contents: read
+
 env:
   GRAPH_USAGE_REPORT_ENABLED: "false"
+  RUSTUP_TOOLCHAIN: "1.99.0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
   corpus:
@@ -20,7 +26,7 @@ jobs:
       fail-fast: false
       matrix:
         engine: [legacy, experimental]
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
       CARGO_INCREMENTAL: 0
@@ -29,11 +35,13 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       SCCACHE_GHA_RW_MODE: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'READ_ONLY' || 'READ_WRITE' }}
     steps:
-      - uses: useblacksmith/checkout@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install native dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libcypher-parser-dev libgraphblas-dev pkg-config just
+          sudo apt-get install -y build-essential clang libclang-dev cmake libcypher-parser-dev libgraphblas-dev pkg-config just
       - name: LAGraph
         uses: ./.github/actions/lagraph
       - uses: dtolnay/rust-toolchain@1.99.0
@@ -64,16 +72,18 @@ jobs:
   aggregate:
     if: always() && needs.corpus.result != 'skipped'
     needs: corpus
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       RUST_MIN_STACK: 33554432
     steps:
-      - uses: useblacksmith/checkout@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libcypher-parser-dev libgraphblas-dev pkg-config just
+          sudo apt-get install -y build-essential clang libclang-dev cmake libcypher-parser-dev libgraphblas-dev pkg-config just
       - name: LAGraph
         uses: ./.github/actions/lagraph
       - uses: dtolnay/rust-toolchain@1.99.0
