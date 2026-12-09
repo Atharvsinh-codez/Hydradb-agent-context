@@ -4,7 +4,7 @@ HydraDB is a graph database with vector retrieval for agent context. It gives an
 
 **Status:** The implementation, local quickstart, and CI improvements are merged in [Hydradb-agent-context](https://github.com/Atharvsinh-codez/Hydradb-agent-context). Verified `main`: [`ce3871d`](https://github.com/Atharvsinh-codez/Hydradb-agent-context/commit/ce3871d17e1538c4dc79f4f0dab0cd52fcb64284). The repository is public. Agent context is off by default and can be exercised locally; there is no hosted self-serve service or production rollout yet.
 
-## What we changed
+## What i changed
 
 | Area | What landed |
 | --- | --- |
