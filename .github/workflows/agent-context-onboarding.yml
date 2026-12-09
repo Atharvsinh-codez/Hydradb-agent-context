@@ -61,4 +61,4 @@ jobs:
           Path(sys.argv[1]).write_text(chunks[0])
           PY
           bash "$snippet" | tee "$RUNNER_TEMP/context-onboarding.log"
-          test "$(grep -c '^OK ' "$RUNNER_TEMP/context-onboarding.log")" -eq 4
+          test "$(grep -c '^OK: ' "$RUNNER_TEMP/context-onboarding.log")" -eq 4
