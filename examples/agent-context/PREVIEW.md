@@ -1,5 +1,8 @@
 # Private preview: local operator path
 
+New to the preview? Start with the [local first-ten-minutes exercise](FIRST-TEN-MINUTES.md)
+to boot an empty node, invite a developer, and try private memory and knowledge.
+
 For export/delete, canary controls, monitoring, and restore procedures, see
 the [agent-context operations runbook](OPERATIONS.md).
 

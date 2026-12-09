@@ -1,6 +1,8 @@
 # Agent context (Phase 1 staging)
 
-For the separate invite-only mode, see [Private preview](PREVIEW.md).
+For the separate invite-only mode, start with the
+[local first-ten-minutes exercise](FIRST-TEN-MINUTES.md) or see the
+[private preview operator guide](PREVIEW.md).
 
 Use the graph node's public HTTP listener. The typed context routes are absent
 unless `GRAPH_AGENT_CONTEXT=true`; the internal HTTP listener never serves them.

@@ -1,0 +1,64 @@
+name: Agent context onboarding
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/agent-context-onboarding.yml'
+      - 'examples/agent-context/**'
+      - 'src/client/context*'
+      - 'src/client/context/**'
+      - 'src/bin/graph-node.rs'
+      - 'justfile'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-context-onboarding-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  loopback:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang libclang-dev cmake libcypher-parser-dev libgraphblas-dev pkg-config just
+      - uses: ./.github/actions/lagraph
+      - name: Build the local example server
+        run: |
+          pkg-config --exists cypher-parser
+          ldconfig -p | grep -i libgraphblas
+          just build-agent-context-node
+      - name: Run the documented loopback example
+        shell: bash
+        run: |
+          snippet="$(mktemp)"
+          trap 'rm -f "$snippet"' EXIT
+          python3 - "$snippet" <<'PY'
+          from pathlib import Path
+          import re, sys
+
+          guide = Path("examples/agent-context/FIRST-TEN-MINUTES.md").read_text()
+          chunks = re.findall(r"^```bash\n(env -i .*?)^```$", guide, re.S | re.M)
+          if len(chunks) != 1:
+              raise SystemExit("Expected one documented loopback shell block")
+          Path(sys.argv[1]).write_text(chunks[0])
+          PY
+          bash "$snippet" | tee "$RUNNER_TEMP/context-onboarding.log"
+          test "$(grep -c '^OK ' "$RUNNER_TEMP/context-onboarding.log")" -eq 4

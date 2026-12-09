@@ -271,6 +271,10 @@ bench-agent-context:
     cargo build --release --locked --features server-runtime --bin graph-node
     GRAPH_CONTEXT_NODE="{{target_directory}}/release/graph-node" node examples/agent-context/check.ts benchmark
 
+# Build the local preview runtime without running the test suite or benchmarks.
+build-agent-context-node:
+    cargo build --locked --features server-runtime --bin graph-node
+
 test-agent-context-preview:
     cargo build --locked --features server-runtime --bin graph-node
     GRAPH_CONTEXT_NODE="{{target_directory}}/debug/graph-node" node examples/agent-context/check-preview.ts
